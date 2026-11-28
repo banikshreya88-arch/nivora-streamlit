@@ -1,5 +1,4 @@
-streamlit==1.40.0
-google-genai==1.2.0
-edge-tts==7.0.0
-pillow==11.0.0
-sqlalchemy==2.0.36
+streamlit
+google-genai
+edge-tts
+pillow
