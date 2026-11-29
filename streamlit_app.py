@@ -1,27 +1,19 @@
-import asyncio
 import base64
-import concurrent.futures
-import hashlib
-import io
 import json
 import os
-import re
 import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-import edge_tts
 import streamlit as st
 import streamlit.components.v1 as components
-from google import genai
-from google.genai import types
 
 # ==========================================================
-# 1. PAGE CONFIG & FULL-SCREEN VOICE-FIRST STYLING
+# 1. PAGE CONFIG & FULL-SCREEN REAL-TIME VOICE STYLING
 # ==========================================================
 st.set_page_config(
-    page_title="NIVORA — Voice AI Companion",
+    page_title="NIVORA — Real-Time Voice AI",
     page_icon="✨",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -32,20 +24,17 @@ st.markdown(
     <style>
       #MainMenu, footer, header { visibility: hidden; height: 0; }
       .block-container {
-        padding: 0.4rem 0.6rem 0.6rem 0.6rem !important;
+        padding: 0 !important;
+        margin: 0 !important;
         max-width: 100% !important;
       }
+      [data-testid="stAppViewContainer"] {
+        background: #040714 !important;
+      }
       iframe {
-        border-radius: 16px !important;
+        border: none !important;
         width: 100% !important;
-      }
-      /* Compact '+' uploader styling */
-      [data-testid="stFileUploader"] section {
-        padding: 0.25rem 0.5rem !important;
-        min-height: 44px !important;
-      }
-      [data-testid="stFileUploader"] section > div {
-        display: none;
+        display: block !important;
       }
     </style>
     """,
@@ -57,30 +46,6 @@ LOGO_PATH = Path("assets/nivora_logo.png")
 BOY_IMG_PATH = Path("assets/boy_companion.jpg")
 GIRL_IMG_PATH = Path("assets/girl_companion.jpg")
 
-CHAT_FALLBACK_MODELS = [
-    "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.0-flash",
-    "gemini-2.5-flash",
-]
-IMAGE_FALLBACK_MODELS = [
-    "gemini-3.1-flash-image",
-    "gemini-nano-banana-2.1",
-    "gemini-3.1-flash-lite-image",
-    "gemini-2.5-flash-image",
-]
-
-VOICE_MAP = {
-    "en": ("en-US-AndrewNeural", "en-US-AvaNeural"),
-    "bn": ("bn-IN-BashkarNeural", "bn-IN-TanishaaNeural"),
-    "hi": ("hi-IN-MadhurNeural", "hi-IN-SwaraNeural"),
-    "ta": ("ta-IN-ValluvarNeural", "ta-IN-PallaviNeural"),
-    "te": ("te-IN-MohanNeural", "te-IN-ShrutiNeural"),
-    "mr": ("mr-IN-ManoharNeural", "mr-IN-AarohiNeural"),
-    "gu": ("gu-IN-NiranjanNeural", "gu-IN-DhwaniNeural"),
-    "kn": ("kn-IN-GaganNeural", "kn-IN-SapnaNeural"),
-    "ml": ("ml-IN-MidhunNeural", "ml-IN-SobhanaNeural"),
-}
 
 # ==========================================================
 # 2. DATABASE (Users & Long-Term Memory)
@@ -150,21 +115,6 @@ def db_list_memories(user_id: str):
     return [{"id": r[0], "category": r[1], "content": r[2]} for r in rows]
 
 
-def db_add_memory(user_id: str, category: str, content: str, importance: int = 4):
-    conn = sqlite3.connect(DB_PATH)
-    existing = conn.execute(
-        "SELECT 1 FROM memories WHERE user_id = ? AND lower(content) = ?",
-        (user_id, content.lower().strip()),
-    ).fetchone()
-    if not existing:
-        conn.execute(
-            "INSERT INTO memories (id, user_id, category, content, importance, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (str(uuid.uuid4()), user_id, category, content.strip(), importance, datetime.now(timezone.utc).isoformat()),
-        )
-        conn.commit()
-    conn.close()
-
-
 def db_delete_memory(mem_id: str):
     conn = sqlite3.connect(DB_PATH)
     conn.execute("DELETE FROM memories WHERE id = ?", (mem_id,))
@@ -172,9 +122,6 @@ def db_delete_memory(mem_id: str):
     conn.close()
 
 
-# ==========================================================
-# 3. GEMINI MULTI-KEY FAILOVER + AUTO MODEL SWITCHING
-# ==========================================================
 def get_api_keys() -> list[str]:
     raw = ""
     try:
@@ -186,95 +133,6 @@ def get_api_keys() -> list[str]:
     return [k.strip() for k in raw.split(",") if k.strip()]
 
 
-def call_gemini_auto(contents, config=None, is_image=False):
-    keys = get_api_keys()
-    if not keys:
-        raise RuntimeError("GEMINI_API_KEYS not found! Add it in Streamlit Secrets.")
-
-    cache_key = "img" if is_image else "chat"
-    working = st.session_state.setdefault("_working_models", {})
-    candidates = []
-    if cache_key in working:
-        candidates.append(working[cache_key])
-    for m in (IMAGE_FALLBACK_MODELS if is_image else CHAT_FALLBACK_MODELS):
-        if m not in candidates:
-            candidates.append(m)
-
-    last_err = None
-    for key in keys:
-        client = genai.Client(api_key=key)
-        queue = list(candidates)
-        tried = set()
-        discovered = False
-
-        while queue:
-            model = queue.pop(0)
-            if model in tried:
-                continue
-            tried.add(model)
-            try:
-                kwargs = {"model": model, "contents": contents}
-                if config is not None:
-                    kwargs["config"] = config
-                resp = client.models.generate_content(**kwargs)
-                working[cache_key] = model
-                return resp
-            except Exception as exc:
-                last_err = exc
-                err_str = str(exc)
-                err_lower = err_str.lower()
-                if any(
-                    t in err_lower
-                    for t in [
-                        "404", "not_found", "no longer available", "deprecated",
-                        "429", "resource_exhausted", "quota",
-                        "500", "503", "unavailable", "overloaded", "internal",
-                    ]
-                ):
-                    rec = re.search(r"models/([a-zA-Z0-9._-]+)", err_str)
-                    if rec and rec.group(1) not in tried:
-                        queue.insert(0, rec.group(1))
-                    elif not queue and not discovered:
-                        discovered = True
-                        try:
-                            for m_obj in client.models.list():
-                                name = (getattr(m_obj, "name", "") or "").replace("models/", "")
-                                if is_image and ("image" in name or "banana" in name):
-                                    queue.append(name)
-                                elif not is_image and "gemini" in name and "image" not in name and "embedding" not in name:
-                                    queue.append(name)
-                        except Exception:
-                            pass
-                    continue
-                break
-    raise last_err or RuntimeError("Gemini call failed.")
-
-
-async def _tts_async(text: str, gender: str, lang: str = "en") -> bytes:
-    clean = re.sub(r"[*_`#>\[\]]", "", text).strip() or "Ready."
-    male_v, female_v = VOICE_MAP.get(lang, VOICE_MAP["en"])
-    voice = male_v if gender == "boy" else female_v
-    comm = edge_tts.Communicate(clean, voice=voice)
-    buf = io.BytesIO()
-    async for chunk in comm.stream():
-        if chunk["type"] == "audio":
-            buf.write(chunk["data"])
-    return buf.getvalue()
-
-
-def generate_voice_bytes(text: str, gender: str, lang: str = "en") -> bytes | None:
-    try:
-        return asyncio.run(_tts_async(text, gender, lang))
-    except RuntimeError:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            return ex.submit(asyncio.run, _tts_async(text, gender, lang)).result(timeout=15)
-    except Exception:
-        return None
-
-
-# ==========================================================
-# 4. FULL-SCREEN CHARACTER STAGE (NO TEXT CHAT, REAL-PIXEL BLINK & LIP-SYNC)
-# ==========================================================
 @st.cache_data
 def load_b64(path_str: str) -> str:
     p = Path(path_str)
@@ -283,312 +141,19 @@ def load_b64(path_str: str) -> str:
     return base64.b64encode(p.read_bytes()).decode("utf-8")
 
 
-def render_character_stage(
-    gender: str,
-    audio_bytes: bytes | None = None,
-    phone_img_b64: str | None = None,
-    inspect_phone: bool = False,
-    muted: bool = False,
-):
-    img_path = str(GIRL_IMG_PATH if gender == "girl" else BOY_IMG_PATH)
-    char_b64 = load_b64(img_path)
-    if not char_b64:
-        st.warning("Character image not found in assets/.")
-        return
-
-    audio_b64 = "" if (muted or not audio_bytes) else base64.b64encode(audio_bytes).decode("utf-8")
-    phone_js = json.dumps(f"data:image/png;base64,{phone_img_b64}") if phone_img_b64 else "null"
-    inspect_js = "true" if inspect_phone else "false"
-
-    if gender == "girl":
-        mouth_x, mouth_y, mouth_w = 0.540, 0.348, 0.042
-        eye_l = {"x": 0.514, "y": 0.287, "r": 0.017}
-        eye_r = {"x": 0.562, "y": 0.295, "r": 0.017}
-        phone_rect = {"x": 0.088, "y": 0.402, "w": 0.105, "h": 0.185}
-    else:
-        mouth_x, mouth_y, mouth_w = 0.486, 0.286, 0.040
-        eye_l = {"x": 0.453, "y": 0.228, "r": 0.016}
-        eye_r = {"x": 0.496, "y": 0.236, "r": 0.016}
-        phone_rect = {"x": 0.795, "y": 0.375, "w": 0.095, "h": 0.165}
-
-    html = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-      <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-      <style>
-        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-        html, body {{
-          width: 100%;
-          height: 100%;
-          overflow: hidden;
-          background: radial-gradient(circle at 50% 35%, #161538 0%, #070614 100%);
-          font-family: system-ui, -apple-system, sans-serif;
-        }}
-        .stage {{
-          position: relative;
-          width: 100%;
-          height: 100%;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-        }}
-        canvas {{
-          width: 100%;
-          height: 100%;
-          display: block;
-        }}
-        .controls {{
-          position: absolute;
-          bottom: 12px;
-          right: 12px;
-          z-index: 10;
-        }}
-        .btn {{
-          background: rgba(15, 23, 42, 0.84);
-          color: #38bdf8;
-          border: 1px solid rgba(56, 189, 248, 0.5);
-          padding: 8px 14px;
-          border-radius: 999px;
-          font-size: 13px;
-          font-weight: 600;
-          cursor: pointer;
-          backdrop-filter: blur(8px);
-        }}
-      </style>
-    </head>
-    <body>
-      <div class="stage">
-        <canvas id="charCanvas"></canvas>
-        <div class="controls">
-          <button id="playBtn" class="btn" style="display:none;">🔊 Tap to Hear</button>
-        </div>
-      </div>
-
-      <script>
-        const canvas = document.getElementById("charCanvas");
-        const ctx = canvas.getContext("2d");
-        const playBtn = document.getElementById("playBtn");
-
-        const charImg = new Image();
-        charImg.src = "data:image/jpeg;base64,{char_b64}";
-
-        const phoneImgSrc = {phone_js};
-        let phoneImg = null;
-        if (phoneImgSrc) {{
-          phoneImg = new Image();
-          phoneImg.src = phoneImgSrc;
-        }}
-
-        const mouthCfg = {{ x: {mouth_x}, y: {mouth_y}, w: {mouth_w} }};
-        const eyeL = {json.dumps(eye_l)};
-        const eyeR = {json.dumps(eye_r)};
-        const phoneCfg = {json.dumps(phone_rect)};
-        const inspectMode = {inspect_js};
-
-        let mouthOpen = 0;
-        let analyser = null;
-        let dataArray = null;
-        let audioCtx = null;
-        let audioEl = null;
-        let isSpeaking = false;
-
-        function setupAudio(b64) {{
-          if (!b64) return;
-          playBtn.style.display = "inline-block";
-          audioEl = new Audio("data:audio/mp3;base64," + b64);
-          audioEl.crossOrigin = "anonymous";
-
-          const initAnalyser = () => {{
-            if (!audioCtx) {{
-              const AC = window.AudioContext || window.webkitAudioContext;
-              audioCtx = new AC();
-              const src = audioCtx.createMediaElementSource(audioEl);
-              analyser = audioCtx.createAnalyser();
-              analyser.fftSize = 256;
-              dataArray = new Uint8Array(analyser.frequencyBinCount);
-              src.connect(analyser);
-              analyser.connect(audioCtx.destination);
-            }}
-            if (audioCtx.state === "suspended") audioCtx.resume();
-          }};
-
-          const startPlay = () => {{
-            initAnalyser();
-            audioEl.currentTime = 0;
-            audioEl.play().then(() => {{
-              isSpeaking = true;
-              playBtn.textContent = "🔊 Speaking...";
-            }}).catch(() => {{
-              playBtn.textContent = "🔊 Tap to Hear Voice";
-            }});
-          }};
-
-          audioEl.onended = () => {{
-            isSpeaking = false;
-            mouthOpen = 0;
-            playBtn.textContent = "🔊 Replay";
-          }};
-
-          playBtn.onclick = startPlay;
-          startPlay();
-        }}
-
-        function resizeCanvas() {{
-          const dpr = Math.min(window.devicePixelRatio || 1, 2);
-          canvas.width = canvas.clientWidth * dpr;
-          canvas.height = canvas.clientHeight * dpr;
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        }}
-        window.addEventListener("resize", resizeCanvas);
-        resizeCanvas();
-
-        const startTime = performance.now();
-
-        function drawRealPixelRegion(cxNorm, cyNorm, rxNorm, ryNorm, scaleY, shiftY, offX, offY, dW, dH, tilt) {{
-          const sx = (cxNorm - rxNorm) * charImg.width;
-          const sy = (cyNorm - ryNorm) * charImg.height;
-          const sw = rxNorm * 2 * charImg.width;
-          const sh = ryNorm * 2 * charImg.height;
-
-          const dx = offX + (cxNorm - rxNorm) * dW;
-          const dy = offY + (cyNorm - ryNorm) * dH + shiftY;
-          const dw = rxNorm * 2 * dW;
-          const dh = ryNorm * 2 * dH * scaleY;
-
-          ctx.save();
-          ctx.translate(offX + dW / 2, offY + dH / 2);
-          ctx.rotate(tilt);
-          ctx.translate(-(offX + dW / 2), -(offY + dH / 2));
-
-          ctx.beginPath();
-          ctx.ellipse(dx + dw / 2, dy + (ryNorm * 2 * dH) / 2, dw * 0.5, (ryNorm * 2 * dH) * 0.5, 0, 0, Math.PI * 2);
-          ctx.clip();
-          ctx.drawImage(
-            charImg,
-            sx, sy, sw, sh,
-            dx, dy + ((ryNorm * 2 * dH) - dh) / 2, dw, dh
-          );
-          ctx.restore();
-        }}
-
-        function draw(now) {{
-          requestAnimationFrame(draw);
-          if (!charImg.complete) return;
-
-          const cw = canvas.clientWidth;
-          const ch = canvas.clientHeight;
-          ctx.clearRect(0, 0, cw, ch);
-
-          const scale = Math.min(cw / charImg.width, ch / charImg.height);
-          const drawW = charImg.width * scale;
-          const drawH = charImg.height * scale;
-          const offsetX = (cw - drawW) / 2;
-          const offsetY = (ch - drawH) / 2;
-
-          const t = (now - startTime) / 1000;
-          const breath = Math.sin(t * 2.1) * 1.6;
-          const swayX = Math.sin(t * 0.85) * 1.2;
-          const tilt = Math.sin(t * 0.7) * 0.005;
-
-          const baseOffX = offsetX + swayX;
-          const baseOffY = offsetY + breath;
-
-          ctx.save();
-          ctx.translate(baseOffX + drawW / 2, baseOffY + drawH / 2);
-          ctx.rotate(tilt);
-          ctx.drawImage(charImg, -drawW / 2, -drawH / 2, drawW, drawH);
-          ctx.restore();
-
-          // Real-pixel Eye Blinking (more frequent when inspecting a photo)
-          const blinkPeriod = inspectMode ? 2.2 : 3.6;
-          const blinkCycle = t % blinkPeriod;
-          if (blinkCycle > blinkPeriod - 0.16) {{
-            const blinkAmt = Math.sin(((blinkCycle - (blinkPeriod - 0.16)) / 0.16) * Math.PI);
-            const eyeScaleY = Math.max(0.18, 1.0 - blinkAmt * 0.82);
-            [eyeL, eyeR].forEach((eye) => {{
-              drawRealPixelRegion(eye.x, eye.y, eye.r * 1.4, eye.r * 0.9, eyeScaleY, 0, baseOffX, baseOffY, drawW, drawH, tilt);
-            }});
-          }}
-
-          // Virtual Phone Screen + Inspect Lift Animation when photo is sent
-          if (phoneImg && phoneImg.complete) {{
-            const lift = inspectMode ? Math.min(1, t * 0.8) : 0;
-            const px = baseOffX + (phoneCfg.x + (0.5 - phoneCfg.x - phoneCfg.w / 2) * lift * 0.65) * drawW;
-            const py = baseOffY + (phoneCfg.y - lift * 0.08) * drawH;
-            const pw = phoneCfg.w * drawW * (1 + lift * 0.85);
-            const ph = phoneCfg.h * drawH * (1 + lift * 0.85);
-
-            ctx.save();
-            ctx.fillStyle = "rgba(10, 15, 35, 0.95)";
-            ctx.beginPath();
-            ctx.roundRect(px - 4, py - 6, pw + 8, ph + 12, 10);
-            ctx.fill();
-            ctx.strokeStyle = "rgba(56, 189, 248, 0.8)";
-            ctx.lineWidth = 2;
-            ctx.stroke();
-
-            ctx.beginPath();
-            ctx.roundRect(px, py, pw, ph, 6);
-            ctx.clip();
-            ctx.drawImage(phoneImg, px, py, pw, ph);
-            ctx.restore();
-          }}
-
-          // Real-time Audio-Driven Lip-Sync
-          let targetMouth = 0;
-          if (isSpeaking && analyser && dataArray) {{
-            analyser.getByteFrequencyData(dataArray);
-            let sum = 0;
-            for (let i = 2; i < 32; i++) sum += dataArray[i];
-            const avg = sum / 30;
-            targetMouth = Math.min(1, Math.max(0, (avg - 12) / 85));
-          }}
-          mouthOpen += (targetMouth - mouthOpen) * 0.45;
-
-          if (mouthOpen > 0.04) {{
-            const lipScaleY = 1.0 + mouthOpen * 0.65;
-            const jawDrop = mouthOpen * 2.5;
-            drawRealPixelRegion(
-              mouthCfg.x,
-              mouthCfg.y + 0.008,
-              mouthCfg.w * 0.95,
-              mouthCfg.w * 0.55,
-              lipScaleY,
-              jawDrop,
-              baseOffX,
-              baseOffY,
-              drawW,
-              drawH,
-              tilt
-            );
-          }}
-        }}
-
-        charImg.onload = () => {{
-          resizeCanvas();
-          setupAudio("{audio_b64}");
-        }};
-        requestAnimationFrame(draw);
-      </script>
-    </body>
-    </html>
-    """
-    components.html(html, height=540)
-
-
 # ==========================================================
-# 5. WELCOME / REGISTRATION SCREEN
+# 3. WELCOME / REGISTRATION SCREEN
 # ==========================================================
 user = db_get_user()
 
 if user is None:
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
+        st.markdown("<div style='height:24px'></div>", unsafe_allow_html=True)
         if LOGO_PATH.exists():
-            st.image(str(LOGO_PATH), width=110)
+            st.image(str(LOGO_PATH), width=100)
         st.title("Welcome to NIVORA")
-        st.caption("Let's get to know you!")
+        st.caption("Real-Time Voice AI Companion")
         name_input = st.text_input("What is your name?", placeholder="Enter your name...")
         c_boy, c_girl = st.columns(2)
         with c_boy:
@@ -612,20 +177,10 @@ if user is None:
                 st.rerun()
     st.stop()
 
-# ==========================================================
-# 6. SIDEBAR (Memories, Character Switch, Study Mode)
-# ==========================================================
-if "muted" not in st.session_state:
-    st.session_state.muted = False
-if "last_audio" not in st.session_state:
-    st.session_state.last_audio = None
-if "last_phone_img" not in st.session_state:
-    st.session_state.last_phone_img = None
-if "blackboard" not in st.session_state:
-    st.session_state.blackboard = None
-if "last_audio_hash" not in st.session_state:
-    st.session_state.last_audio_hash = None
 
+# ==========================================================
+# 4. SIDEBAR (Character Switch & Saved Memories)
+# ==========================================================
 with st.sidebar:
     if LOGO_PATH.exists():
         st.image(str(LOGO_PATH), width=64)
@@ -633,8 +188,7 @@ with st.sidebar:
     st.caption(f"NIVORA ({user['character_gender'].title()})")
 
     with st.expander("🧠 Saved Memories"):
-        mems = db_list_memories(user["id"])
-        for m in mems:
+        for m in db_list_memories(user["id"]):
             c1, c2 = st.columns([4, 1])
             c1.write(f"• {m['content']}")
             if c2.button("🗑️", key=f"del_{m['id']}"):
@@ -655,122 +209,845 @@ with st.sidebar:
             conn.close()
             st.rerun()
 
+
 # ==========================================================
-# 7. FULL-SCREEN CHARACTER + BLACKBOARD + VOICE-ONLY BAR
+# 5. FULL-SCREEN REAL-TIME VOICE + ORB + '+' + MUTE STAGE
 # ==========================================================
-if st.session_state.blackboard:
-    bb = st.session_state.blackboard
-    c_bb, c_close = st.columns([6, 1])
-    c_bb.markdown(f"### 🧑‍🏫 Blackboard: {bb.get('title', 'Study Topic')}")
-    if c_close.button("✖ Close Board", use_container_width=True):
-        st.session_state.blackboard = None
-        st.rerun()
-    st.markdown(
-        f"""
-        <div style="background:#0a2a1e;border:6px solid #5c3a21;border-radius:14px;padding:18px;color:#e2f5ea;">
-          <p style="font-size:16px;font-weight:600;">{bb.get('summary', '')}</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    for eq in bb.get("equations", []):
-        st.code(eq)
-    for s in bb.get("steps", []):
-        st.markdown(f"**Step {s.get('step_number')}: {s.get('heading')}** — {s.get('explanation')}")
+api_keys = get_api_keys()
+if not api_keys:
+    st.error("GEMINI_API_KEYS not found in Streamlit Secrets.")
+    st.stop()
 
-render_character_stage(
-    user["character_gender"],
-    audio_bytes=st.session_state.last_audio,
-    phone_img_b64=st.session_state.last_phone_img,
-    inspect_phone=bool(st.session_state.last_phone_img),
-    muted=st.session_state.muted,
-)
+gender = user["character_gender"]
+img_path = str(GIRL_IMG_PATH if gender == "girl" else BOY_IMG_PATH)
+char_b64 = load_b64(img_path)
+if not char_b64:
+    st.error("Character image not found in assets/.")
+    st.stop()
 
-# Minimal Voice-First Bottom Control Bar: '+' | Direct Voice Mic | Mute/Unmute
-col_plus, col_mic, col_mute = st.columns([1, 5, 1])
+mems = db_list_memories(user["id"])
+mem_text = "\n".join(f"- {m['content']}" for m in mems[:12])
 
-with col_plus:
-    uploaded_img = st.file_uploader(
-        "+",
-        type=["png", "jpg", "jpeg", "webp"],
-        key="plus_uploader",
-    )
-
-with col_mic:
-    voice_input = st.audio_input("Speak to NIVORA", label_visibility="collapsed")
-
-with col_mute:
-    mute_label = "🔇 Unmute" if st.session_state.muted else "🔊 Mute"
-    if st.button(mute_label, use_container_width=True):
-        st.session_state.muted = not st.session_state.muted
-        st.rerun()
-
-# Handle Direct Voice-to-Voice (with optional '+' image!)
-if voice_input is not None:
-    audio_in_bytes = voice_input.read()
-    in_hash = hashlib.md5(audio_in_bytes).hexdigest()
-
-    if in_hash != st.session_state.last_audio_hash:
-        st.session_state.last_audio_hash = in_hash
-
-        img_bytes = uploaded_img.read() if uploaded_img else None
-        if img_bytes:
-            st.session_state.last_phone_img = base64.b64encode(img_bytes).decode()
-
-        mems = db_list_memories(user["id"])
-        mem_text = "\n".join(f"- {m['content']}" for m in mems[:12])
-
-        sys_prompt = f"""You are NIVORA, a warm, intelligent 3D AI Voice Companion talking directly to {user['name']}.
+system_prompt = f"""You are NIVORA, a warm, intelligent Real-Time Voice AI Companion talking live with {user['name']}.
 Long-term memories about {user['name']}:
 {mem_text}
 
-CRITICAL VOICE & MULTILINGUAL RULES:
-1. Understand the user's spoken audio in ANY Indian language (Bengali, Hindi, Tamil, Telugu, Marathi, Gujarati, etc.) or English.
-2. Reply naturally in the EXACT SAME language the user spoke, using conversational spoken sentences (no markdown bullets or asterisks).
-3. Always prefix your response with a language tag: <LANG>bn</LANG> (or hi, en, ta, te, mr, gu, kn, ml).
-4. If the user asks to explain a study topic, math, science, or says they don't understand (or asks to show on the board), append:
-   <BLACKBOARD_JSON>{{"title":"Topic","summary":"Clear summary","equations":["..."],"steps":[{{"step_number":1,"heading":"Step","explanation":"Explanation in user's language"}}]}}</BLACKBOARD_JSON>
-   AND explain the entire topic aloud in your voice response!
-5. If the user shared a personal fact/preference, append <MEMORY>standalone fact in English</MEMORY> at the end so it is saved forever.
+CRITICAL LIVE VOICE RULES:
+1. Understand the user in ANY Indian language (Bengali, Hindi, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam) or English.
+2. Always reply naturally and conversationally in the EXACT SAME language the user just spoke.
+3. Keep spoken replies concise, warm, and natural — never read out markdown symbols or asterisks.
+4. When the user sends/shows a photo, look closely at it and immediately describe, react to, or answer questions about it in the user's language.
+5. Whenever the user asks to explain a study topic, math, science, or says they don't understand (or asks to explain on the board) in ANY Indian language or English, ALWAYS call the `show_blackboard` tool with the full topic, summary, equations, and step-by-step points in the user's language while explaining the entire topic aloud in your voice!
 """
 
-        with st.spinner("NIVORA is listening..."):
-            try:
-                parts = [types.Part.from_bytes(data=audio_in_bytes, mime_type="audio/wav")]
-                if img_bytes:
-                    parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+if gender == "girl":
+    mouth_x, mouth_y, mouth_w = 0.540, 0.348, 0.042
+    eye_l = {"x": 0.514, "y": 0.287, "r": 0.017}
+    eye_r = {"x": 0.562, "y": 0.295, "r": 0.017}
+    phone_rect = {"x": 0.088, "y": 0.402, "w": 0.105, "h": 0.185}
+    voice_name = "Aoede"
+else:
+    mouth_x, mouth_y, mouth_w = 0.486, 0.286, 0.040
+    eye_l = {"x": 0.453, "y": 0.228, "r": 0.016}
+    eye_r = {"x": 0.496, "y": 0.236, "r": 0.016}
+    phone_rect = {"x": 0.795, "y": 0.375, "w": 0.095, "h": 0.165}
+    voice_name = "Puck"
 
-                resp = call_gemini_auto(
-                    [types.Content(role="user", parts=parts)],
-                    config=types.GenerateContentConfig(system_instruction=sys_prompt, temperature=0.7),
-                    is_image=False,
-                )
-                raw_reply = (resp.text or "").strip()
+html_stage = f"""
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    html, body {{
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 35%, #11183a 0%, #030612 100%);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      color: #f8fafc;
+      user-select: none;
+    }}
+    .stage {{
+      position: relative;
+      width: 100%;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }}
+    canvas {{
+      width: 100%;
+      height: 100%;
+      display: block;
+    }}
 
-                # Extract Language tag
-                lang_match = re.search(r"<LANG>([a-z]{2})</LANG>", raw_reply)
-                detected_lang = lang_match.group(1) if lang_match else "en"
-                clean_reply = re.sub(r"<LANG>.*?</LANG>", "", raw_reply).strip()
+    /* Interactive Study Blackboard Overlay */
+    .blackboard {{
+      position: absolute;
+      top: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: min(94%, 760px);
+      max-height: 52vh;
+      overflow-y: auto;
+      background: linear-gradient(160deg, #0b2c20 0%, #061c14 100%);
+      border: 5px solid #6b4423;
+      border-radius: 16px;
+      padding: 16px 20px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.75);
+      z-index: 30;
+      display: none;
+    }}
+    .blackboard.active {{ display: block; }}
+    .bb-header {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid rgba(255,255,255,0.16);
+      padding-bottom: 8px;
+      margin-bottom: 10px;
+    }}
+    .bb-title {{
+      font-size: 18px;
+      font-weight: 700;
+      color: #fde68a;
+    }}
+    .bb-close {{
+      background: rgba(255,255,255,0.12);
+      color: #fff;
+      border: none;
+      border-radius: 999px;
+      width: 30px;
+      height: 30px;
+      font-size: 16px;
+      cursor: pointer;
+    }}
+    .bb-summary {{
+      font-size: 14px;
+      line-height: 1.5;
+      color: #d1fae5;
+      margin-bottom: 10px;
+    }}
+    .bb-eq {{
+      background: rgba(0,0,0,0.35);
+      border-left: 3px solid #38bdf8;
+      padding: 8px 12px;
+      border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 14px;
+      color: #bae6fd;
+      margin-bottom: 8px;
+    }}
+    .bb-step {{
+      font-size: 14px;
+      line-height: 1.45;
+      margin-bottom: 6px;
+      color: #ecfdf5;
+    }}
 
-                # Extract Memory tag
-                mem_match = re.search(r"<MEMORY>(.*?)</MEMORY>", clean_reply, re.DOTALL)
-                if mem_match:
-                    db_add_memory(user["id"], "fact", mem_match.group(1).strip())
-                clean_reply = re.sub(r"<MEMORY>.*?</MEMORY>", "", clean_reply, flags=re.DOTALL).strip()
+    /* Bottom Floating Real-Time Voice Control Bar */
+    .bottom-bar {{
+      position: absolute;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 28px;
+      z-index: 25;
+      padding: 10px 22px;
+      border-radius: 999px;
+      background: rgba(5, 10, 28, 0.58);
+      backdrop-filter: blur(14px);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      box-shadow: 0 12px 36px rgba(0,0,0,0.6);
+    }}
 
-                # Extract Blackboard JSON
-                bb_match = re.search(r"<BLACKBOARD_JSON>\s*(.*?)\s*</BLACKBOARD_JSON>", clean_reply, re.DOTALL)
-                if bb_match:
-                    try:
-                        st.session_state.blackboard = json.loads(bb_match.group(1))
-                    except Exception:
-                        pass
-                clean_reply = re.sub(r"<BLACKBOARD_JSON>.*?</BLACKBOARD_JSON>", "", clean_reply, flags=re.DOTALL).strip()
+    /* Big Clean '+' Button (No "Upload" text) */
+    .plus-btn {{
+      width: 54px;
+      height: 54px;
+      border-radius: 50%;
+      border: 1.5px solid rgba(148, 163, 184, 0.45);
+      background: rgba(15, 23, 42, 0.85);
+      color: #f8fafc;
+      font-size: 32px;
+      font-weight: 400;
+      line-height: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+    }}
+    .plus-btn:hover {{
+      transform: scale(1.07);
+      border-color: #60a5fa;
+      background: rgba(30, 41, 59, 0.95);
+    }}
 
-                # Generate Natural Male/Female Voice in the user's exact language
-                voice_bytes = generate_voice_bytes(clean_reply, user["character_gender"], lang=detected_lang)
-                st.session_state.last_audio = voice_bytes
-            except Exception as err:
-                st.error(f"NIVORA error: {err}")
-                st.stop()
-        st.rerun()
+    /* Glowing Blue Real-Time Voice Orb (like Gemini Live) */
+    .orb-wrap {{
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+    }}
+    .voice-orb {{
+      width: 72px;
+      height: 72px;
+      border-radius: 50%;
+      border: none;
+      cursor: pointer;
+      background: radial-gradient(circle at 34% 30%, #bae6fd 0%, #3b82f6 48%, #1d4ed8 88%, #1e3a8a 100%);
+      box-shadow: 0 0 26px rgba(59, 130, 246, 0.72), inset 0 0 14px rgba(255,255,255,0.45);
+      transition: transform 0.12s ease, box-shadow 0.18s ease;
+      position: relative;
+    }}
+    .voice-orb.live {{
+      box-shadow: 0 0 38px rgba(56, 189, 248, 0.95), 0 0 70px rgba(37, 99, 235, 0.6), inset 0 0 18px rgba(255,255,255,0.55);
+    }}
+    .voice-orb.off {{
+      filter: grayscale(0.45) brightness(0.75);
+      box-shadow: 0 0 14px rgba(59, 130, 246, 0.35);
+    }}
+    .orb-status {{
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.4px;
+      color: #93c5fd;
+      text-shadow: 0 1px 4px rgba(0,0,0,0.9);
+      white-space: nowrap;
+    }}
+
+    /* Mute / Unmute Button */
+    .mute-btn {{
+      height: 54px;
+      min-width: 54px;
+      padding: 0 16px;
+      border-radius: 999px;
+      border: 1.5px solid rgba(148, 163, 184, 0.45);
+      background: rgba(15, 23, 42, 0.85);
+      color: #f8fafc;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: transform 0.16s ease, border-color 0.16s ease;
+    }}
+    .mute-btn:hover {{
+      transform: scale(1.05);
+      border-color: #60a5fa;
+    }}
+    .mute-btn.muted {{
+      border-color: #ef4444;
+      color: #fca5a5;
+      background: rgba(127, 29, 29, 0.65);
+    }}
+
+    @media (max-width: 600px) {{
+      .bottom-bar {{ gap: 18px; padding: 8px 18px; bottom: 14px; }}
+      .plus-btn {{ width: 48px; height: 48px; font-size: 28px; }}
+      .voice-orb {{ width: 64px; height: 64px; }}
+      .mute-btn {{ height: 48px; padding: 0 12px; font-size: 13px; }}
+    }}
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <canvas id="charCanvas"></canvas>
+
+    <div id="blackboard" class="blackboard">
+      <div class="bb-header">
+        <div id="bbTitle" class="bb-title">Study Blackboard</div>
+        <button id="bbClose" class="bb-close" title="Close">✕</button>
+      </div>
+      <div id="bbSummary" class="bb-summary"></div>
+      <div id="bbEquations"></div>
+      <div id="bbSteps"></div>
+    </div>
+
+    <div class="bottom-bar">
+      <button id="plusBtn" class="plus-btn" title="Send Photo">+</button>
+      <input id="photoInput" type="file" accept="image/*" style="display:none;" />
+
+      <div class="orb-wrap">
+        <button id="orbBtn" class="voice-orb off" title="Tap to Start Real-Time Voice"></button>
+        <div id="orbStatus" class="orb-status">Tap Orb to Talk</div>
+      </div>
+
+      <button id="muteBtn" class="mute-btn" title="Mute / Unmute">🔊 Mute</button>
+    </div>
+  </div>
+
+  <script>
+    // ======================================================
+    // A. FULL-SCREEN REAL-PIXEL CHARACTER STAGE
+    // ======================================================
+    const canvas = document.getElementById("charCanvas");
+    const ctx = canvas.getContext("2d");
+    const charImg = new Image();
+    charImg.src = "data:image/jpeg;base64,{char_b64}";
+
+    const mouthCfg = {{ x: {mouth_x}, y: {mouth_y}, w: {mouth_w} }};
+    const eyeL = {json.dumps(eye_l)};
+    const eyeR = {json.dumps(eye_r)};
+    const phoneCfg = {json.dumps(phone_rect)};
+
+    let phoneImg = null;
+    let inspectMode = false;
+    let inspectStart = 0;
+
+    let mouthOpen = 0;
+    let aiVoiceLevel = 0;
+    let userVoiceLevel = 0;
+    let isAISpeaking = false;
+
+    function resizeCanvas() {{
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = canvas.clientWidth * dpr;
+      canvas.height = canvas.clientHeight * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }}
+    window.addEventListener("resize", resizeCanvas);
+    resizeCanvas();
+
+    const startTime = performance.now();
+
+    function drawRealPixelRegion(cxNorm, cyNorm, rxNorm, ryNorm, scaleY, shiftY, offX, offY, dW, dH, tilt) {{
+      const sx = (cxNorm - rxNorm) * charImg.width;
+      const sy = (cyNorm - ryNorm) * charImg.height;
+      const sw = rxNorm * 2 * charImg.width;
+      const sh = ryNorm * 2 * charImg.height;
+
+      const dx = offX + (cxNorm - rxNorm) * dW;
+      const dy = offY + (cyNorm - ryNorm) * dH + shiftY;
+      const dw = rxNorm * 2 * dW;
+      const dh = ryNorm * 2 * dH * scaleY;
+
+      ctx.save();
+      ctx.translate(offX + dW / 2, offY + dH / 2);
+      ctx.rotate(tilt);
+      ctx.translate(-(offX + dW / 2), -(offY + dH / 2));
+
+      ctx.beginPath();
+      ctx.ellipse(dx + dw / 2, dy + (ryNorm * 2 * dH) / 2, dw * 0.5, (ryNorm * 2 * dH) * 0.5, 0, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.drawImage(
+        charImg,
+        sx, sy, sw, sh,
+        dx, dy + ((ryNorm * 2 * dH) - dh) / 2, dw, dh
+      );
+      ctx.restore();
+    }}
+
+    function draw(now) {{
+      requestAnimationFrame(draw);
+      if (!charImg.complete) return;
+
+      const cw = canvas.clientWidth;
+      const ch = canvas.clientHeight;
+      ctx.clearRect(0, 0, cw, ch);
+
+      const scale = Math.min(cw / charImg.width, ch / charImg.height);
+      const drawW = charImg.width * scale;
+      const drawH = charImg.height * scale;
+      const offsetX = (cw - drawW) / 2;
+      const offsetY = (ch - drawH) / 2;
+
+      const t = (now - startTime) / 1000;
+      const breath = Math.sin(t * 2.1) * 1.6;
+      const swayX = Math.sin(t * 0.85) * 1.2;
+      const tilt = Math.sin(t * 0.7) * 0.005;
+
+      const baseOffX = offsetX + swayX;
+      const baseOffY = offsetY + breath;
+
+      ctx.save();
+      ctx.translate(baseOffX + drawW / 2, baseOffY + drawH / 2);
+      ctx.rotate(tilt);
+      ctx.drawImage(charImg, -drawW / 2, -drawH / 2, drawW, drawH);
+      ctx.restore();
+
+      // Real-pixel Eye Blinking (more frequent when inspecting a photo)
+      const blinkPeriod = inspectMode ? 2.1 : 3.5;
+      const blinkCycle = t % blinkPeriod;
+      if (blinkCycle > blinkPeriod - 0.16) {{
+        const blinkAmt = Math.sin(((blinkCycle - (blinkPeriod - 0.16)) / 0.16) * Math.PI);
+        const eyeScaleY = Math.max(0.18, 1.0 - blinkAmt * 0.82);
+        [eyeL, eyeR].forEach((eye) => {{
+          drawRealPixelRegion(eye.x, eye.y, eye.r * 1.4, eye.r * 0.9, eyeScaleY, 0, baseOffX, baseOffY, drawW, drawH, tilt);
+        }});
+      }}
+
+      // Virtual Phone Screen + Inspect Lift Animation when photo is sent
+      if (phoneImg && phoneImg.complete) {{
+        const elapsed = (now - inspectStart) / 1000;
+        const lift = inspectMode ? Math.min(1, elapsed * 1.4) : 0;
+        const px = baseOffX + (phoneCfg.x + (0.5 - phoneCfg.x - phoneCfg.w / 2) * lift * 0.65) * drawW;
+        const py = baseOffY + (phoneCfg.y - lift * 0.08) * drawH;
+        const pw = phoneCfg.w * drawW * (1 + lift * 0.85);
+        const ph = phoneCfg.h * drawH * (1 + lift * 0.85);
+
+        ctx.save();
+        ctx.fillStyle = "rgba(10, 15, 35, 0.95)";
+        ctx.beginPath();
+        ctx.roundRect(px - 4, py - 6, pw + 8, ph + 12, 10);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.85)";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.roundRect(px, py, pw, ph, 6);
+        ctx.clip();
+        ctx.drawImage(phoneImg, px, py, pw, ph);
+        ctx.restore();
+      }}
+
+      // Real-time Audio-Driven Lip-Sync
+      const targetMouth = isAISpeaking ? Math.min(1, aiVoiceLevel * 2.8) : 0;
+      mouthOpen += (targetMouth - mouthOpen) * 0.45;
+
+      if (mouthOpen > 0.04) {{
+        const lipScaleY = 1.0 + mouthOpen * 0.68;
+        const jawDrop = mouthOpen * 2.6;
+        drawRealPixelRegion(
+          mouthCfg.x,
+          mouthCfg.y + 0.008,
+          mouthCfg.w * 0.95,
+          mouthCfg.w * 0.55,
+          lipScaleY,
+          jawDrop,
+          baseOffX,
+          baseOffY,
+          drawW,
+          drawH,
+          tilt
+        );
+      }}
+
+      // Pulse the Glowing Blue Orb with voice energy
+      const orbEl = document.getElementById("orbBtn");
+      if (orbEl && liveActive) {{
+        const energy = isAISpeaking ? aiVoiceLevel : userVoiceLevel;
+        const s = 1 + Math.min(0.26, energy * 0.55);
+        orbEl.style.transform = `scale(${{s.toFixed(3)}})`;
+      }}
+    }}
+    requestAnimationFrame(draw);
+
+    // ======================================================
+    // B. BLACKBOARD & '+' PHOTO UPLOAD & MUTE CONTROLS
+    // ======================================================
+    const bbEl = document.getElementById("blackboard");
+    document.getElementById("bbClose").onclick = () => bbEl.classList.remove("active");
+
+    function renderBlackboard(data) {{
+      document.getElementById("bbTitle").textContent = "🧑‍🏫 " + (data.title || "Study Topic");
+      document.getElementById("bbSummary").textContent = data.summary || "";
+      const eqBox = document.getElementById("bbEquations");
+      eqBox.innerHTML = "";
+      (data.equations || []).forEach((eq) => {{
+        const d = document.createElement("div");
+        d.className = "bb-eq";
+        d.textContent = eq;
+        eqBox.appendChild(d);
+      }});
+      const stBox = document.getElementById("bbSteps");
+      stBox.innerHTML = "";
+      (data.steps || []).forEach((s) => {{
+        const d = document.createElement("div");
+        d.className = "bb-step";
+        d.innerHTML = `<strong>Step ${{s.step_number || ""}}: ${{s.heading || ""}}</strong> — ${{s.explanation || ""}}`;
+        stBox.appendChild(d);
+      }});
+      bbEl.classList.add("active");
+    }}
+
+    const plusBtn = document.getElementById("plusBtn");
+    const photoInput = document.getElementById("photoInput");
+    plusBtn.onclick = () => photoInput.click();
+    photoInput.onchange = (e) => {{
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (ev) => {{
+        const dataUrl = ev.target.result;
+        phoneImg = new Image();
+        phoneImg.src = dataUrl;
+        inspectMode = true;
+        inspectStart = performance.now();
+
+        const b64 = dataUrl.split(",")[1];
+        if (ws && ws.readyState === WebSocket.OPEN) {{
+          ws.send(JSON.stringify({{
+            realtimeInput: {{
+              video: {{ data: b64, mimeType: file.type || "image/jpeg" }}
+            }}
+          }}));
+          ws.send(JSON.stringify({{
+            realtimeInput: {{
+              text: "I just showed you this photo on my phone. Look at it carefully and explain or react in the language we are speaking."
+            }}
+          }}));
+        }}
+      }};
+      reader.readAsDataURL(file);
+    }};
+
+    let isMuted = false;
+    const muteBtn = document.getElementById("muteBtn");
+    muteBtn.onclick = () => {{
+      isMuted = !isMuted;
+      if (isMuted) {{
+        muteBtn.textContent = "🔇 Unmute";
+        muteBtn.classList.add("muted");
+        if (outGain) outGain.gain.value = 0;
+        if (micTrack) micTrack.enabled = false;
+      }} else {{
+        muteBtn.textContent = "🔊 Mute";
+        muteBtn.classList.remove("muted");
+        if (outGain) outGain.gain.value = 1;
+        if (micTrack) micTrack.enabled = true;
+      }}
+    }};
+
+    // ======================================================
+    // C. TRUE REAL-TIME GEMINI LIVE API (BIDIRECTIONAL AUDIO)
+    // ======================================================
+    const API_KEYS = {json.dumps(api_keys)};
+    const LIVE_MODELS = [
+      "gemini-3.8-live",
+      "gemini-3.1-flash-live-preview",
+      "gemini-2.5-flash-native-audio-preview-09-2025",
+      "gemini-2.5-flash-native-audio-latest"
+    ];
+    const SYSTEM_PROMPT = {json.dumps(system_prompt)};
+    const VOICE_NAME = {json.dumps(voice_name)};
+
+    const orbBtn = document.getElementById("orbBtn");
+    const orbStatus = document.getElementById("orbStatus");
+
+    let liveActive = false;
+    let ws = null;
+    let audioCtx = null;
+    let outGain = null;
+    let micStream = null;
+    let micTrack = null;
+    let processor = null;
+    let nextPlayTime = 0;
+    let scheduledSources = [];
+    let keyIdx = 0;
+    let modelIdx = 0;
+
+    function floatTo16BitPCM(float32Array) {{
+      const buffer = new ArrayBuffer(float32Array.length * 2);
+      const view = new DataView(buffer);
+      for (let i = 0; i < float32Array.length; i++) {{
+        let s = Math.max(-1, Math.min(1, float32Array[i]));
+        view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+      }}
+      return new Uint8Array(buffer);
+    }}
+
+    function downsampleBuffer(buffer, inputRate, outputRate) {{
+      if (outputRate === inputRate) return buffer;
+      const ratio = inputRate / outputRate;
+      const newLen = Math.round(buffer.length / ratio);
+      const result = new Float32Array(newLen);
+      let offsetResult = 0;
+      let offsetBuffer = 0;
+      while (offsetResult < result.length) {{
+        const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
+        let accum = 0, count = 0;
+        for (let i = offsetBuffer; i < nextOffsetBuffer && i < buffer.length; i++) {{
+          accum += buffer[i];
+          count++;
+        }}
+        result[offsetResult] = count > 0 ? accum / count : 0;
+        offsetResult++;
+        offsetBuffer = nextOffsetBuffer;
+      }}
+      return result;
+    }}
+
+    function uint8ToBase64(bytes) {{
+      let bin = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {{
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }}
+      return btoa(bin);
+    }}
+
+    function base64ToInt16(b64) {{
+      const bin = atob(b64);
+      const len = bin.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+      return new Int16Array(bytes.buffer);
+    }}
+
+    function stopPlaybackQueue() {{
+      scheduledSources.forEach((src) => {{
+        try {{ src.stop(); }} catch (e) {{}}
+      }});
+      scheduledSources = [];
+      if (audioCtx) nextPlayTime = audioCtx.currentTime;
+      isAISpeaking = false;
+      aiVoiceLevel = 0;
+    }}
+
+    function playPCM24k(b64Data) {{
+      if (!audioCtx) return;
+      const int16 = base64ToInt16(b64Data);
+      const float32 = new Float32Array(int16.length);
+      let sum = 0;
+      for (let i = 0; i < int16.length; i++) {{
+        float32[i] = int16[i] / 32768.0;
+        sum += Math.abs(float32[i]);
+      }}
+      const level = sum / Math.max(1, float32.length);
+
+      const audioBuf = audioCtx.createBuffer(1, float32.length, 24000);
+      audioBuf.getChannelData(0).set(float32);
+
+      const src = audioCtx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(outGain);
+
+      const now = audioCtx.currentTime;
+      if (nextPlayTime < now) nextPlayTime = now + 0.02;
+      src.start(nextPlayTime);
+
+      const dur = audioBuf.duration;
+      const playAt = nextPlayTime;
+      nextPlayTime += dur;
+      scheduledSources.push(src);
+
+      setTimeout(() => {{
+        if (!liveActive) return;
+        isAISpeaking = true;
+        aiVoiceLevel = Math.min(1, level * 5.0);
+        orbStatus.textContent = "NIVORA Speaking...";
+      }}, Math.max(0, (playAt - now) * 1000));
+
+      src.onended = () => {{
+        scheduledSources = scheduledSources.filter((s) => s !== src);
+        if (scheduledSources.length === 0) {{
+          isAISpeaking = false;
+          aiVoiceLevel = 0;
+          if (liveActive) orbStatus.textContent = "Listening...";
+        }}
+      }};
+    }}
+
+    function connectLiveSocket() {{
+      if (!liveActive) return;
+      const key = API_KEYS[keyIdx % API_KEYS.length];
+      const model = LIVE_MODELS[modelIdx % LIVE_MODELS.length];
+      orbStatus.textContent = "Connecting...";
+
+      const url = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${{key}}`;
+      ws = new WebSocket(url);
+
+      ws.onopen = () => {{
+        const setupMsg = {{
+          setup: {{
+            model: `models/${{model}}`,
+            generationConfig: {{
+              responseModalities: ["AUDIO"],
+              speechConfig: {{
+                voiceConfig: {{
+                  prebuiltVoiceConfig: {{ voiceName: VOICE_NAME }}
+                }}
+              }}
+            }},
+            systemInstruction: {{
+              parts: [{{ text: SYSTEM_PROMPT }}]
+            }},
+            tools: [{{
+              functionDeclarations: [{{
+                name: "show_blackboard",
+                description: "Open the study blackboard on screen to write equations and step-by-step points while explaining the topic aloud in the user's language.",
+                parameters: {{
+                  type: "OBJECT",
+                  properties: {{
+                    title: {{ type: "STRING" }},
+                    summary: {{ type: "STRING" }},
+                    equations: {{ type: "ARRAY", items: {{ type: "STRING" }} }},
+                    steps: {{
+                      type: "ARRAY",
+                      items: {{
+                        type: "OBJECT",
+                        properties: {{
+                          step_number: {{ type: "INTEGER" }},
+                          heading: {{ type: "STRING" }},
+                          explanation: {{ type: "STRING" }}
+                        }}
+                      }}
+                    }}
+                  }},
+                  required: ["title", "summary", "steps"]
+                }}
+              }}]
+            }}]
+          }}
+        }};
+        ws.send(JSON.stringify(setupMsg));
+      }};
+
+      ws.onmessage = async (event) => {{
+        let raw = event.data;
+        if (raw instanceof Blob) raw = await raw.text();
+        let msg;
+        try {{ msg = JSON.parse(raw); }} catch (e) {{ return; }}
+
+        if (msg.setupComplete) {{
+          orbStatus.textContent = "Listening...";
+          return;
+        }}
+
+        if (msg.serverContent) {{
+          const sc = msg.serverContent;
+          if (sc.interrupted) {{
+            stopPlaybackQueue();
+          }}
+          if (sc.modelTurn && sc.modelTurn.parts) {{
+            for (const part of sc.modelTurn.parts) {{
+              if (part.inlineData && part.inlineData.data) {{
+                playPCM24k(part.inlineData.data);
+              }}
+            }}
+          }}
+        }}
+
+        if (msg.toolCall && msg.toolCall.functionCalls) {{
+          const responses = [];
+          for (const fc of msg.toolCall.functionCalls) {{
+            if (fc.name === "show_blackboard") {{
+              renderBlackboard(fc.args || {{}});
+              responses.push({{
+                name: fc.name,
+                id: fc.id,
+                response: {{ result: {{ status: "displayed_on_screen" }} }}
+              }});
+            }}
+          }}
+          if (responses.length && ws.readyState === WebSocket.OPEN) {{
+            ws.send(JSON.stringify({{ toolResponse: {{ functionResponses: responses }} }}));
+          }}
+        }}
+      }};
+
+      ws.onclose = (ev) => {{
+        if (!liveActive) return;
+        // Auto-failover to next model / API key if closed unexpectedly
+        if (ev.code !== 1000) {{
+          modelIdx++;
+          if (modelIdx % LIVE_MODELS.length === 0) keyIdx++;
+          setTimeout(connectLiveSocket, 650);
+        }}
+      }};
+    }}
+
+    async function startLiveVoice() {{
+      try {{
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!audioCtx) {{
+          audioCtx = new AC();
+          outGain = audioCtx.createGain();
+          outGain.gain.value = isMuted ? 0 : 1;
+          outGain.connect(audioCtx.destination);
+        }}
+        if (audioCtx.state === "suspended") await audioCtx.resume();
+
+        micStream = await navigator.mediaDevices.getUserMedia({{
+          audio: {{
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          }}
+        }});
+        micTrack = micStream.getAudioTracks()[0];
+        if (isMuted && micTrack) micTrack.enabled = false;
+
+        const source = audioCtx.createMediaStreamSource(micStream);
+        processor = audioCtx.createScriptProcessor(4096, 1, 1);
+
+        processor.onaudioprocess = (e) => {{
+          if (!liveActive || isMuted) {{
+            userVoiceLevel = 0;
+            return;
+          }}
+          const input = e.inputBuffer.getChannelData(0);
+          let sum = 0;
+          for (let i = 0; i < input.length; i++) sum += Math.abs(input[i]);
+          userVoiceLevel = Math.min(1, (sum / input.length) * 6.0);
+
+          if (ws && ws.readyState === WebSocket.OPEN) {{
+            const down = downsampleBuffer(input, audioCtx.sampleRate, 16000);
+            const pcm16 = floatTo16BitPCM(down);
+            const b64 = uint8ToBase64(pcm16);
+            ws.send(JSON.stringify({{
+              realtimeInput: {{
+                audio: {{
+                  data: b64,
+                  mimeType: "audio/pcm;rate=16000"
+                }}
+              }}
+            }}));
+          }}
+        }};
+
+        source.connect(processor);
+        processor.connect(audioCtx.destination);
+
+        liveActive = true;
+        orbBtn.classList.remove("off");
+        orbBtn.classList.add("live");
+        connectLiveSocket();
+      }} catch (err) {{
+        orbStatus.textContent = "Mic Permission Needed";
+      }}
+    }}
+
+    function stopLiveVoice() {{
+      liveActive = false;
+      orbBtn.classList.remove("live");
+      orbBtn.classList.add("off");
+      orbBtn.style.transform = "scale(1)";
+      orbStatus.textContent = "Tap Orb to Talk";
+      stopPlaybackQueue();
+      if (processor) {{
+        try {{ processor.disconnect(); }} catch (e) {{}}
+        processor = null;
+      }}
+      if (micStream) {{
+        micStream.getTracks().forEach((t) => t.stop());
+        micStream = null;
+      }}
+      if (ws) {{
+        try {{ ws.close(1000); }} catch (e) {{}}
+        ws = null;
+      }}
+    }}
+
+    orbBtn.onclick = () => {{
+      if (liveActive) stopLiveVoice();
+      else startLiveVoice();
+    }};
+  </script>
+</body>
+</html>
+"""
+
+components.html(html_stage, height=740)
