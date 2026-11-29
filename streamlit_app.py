@@ -494,6 +494,35 @@ def render_character_stage(
         resizeCanvas();
 
         const startTime = performance.now();
+
+        // Helper: warps a soft-feathered horizontal/rectangular region of the REAL image pixels
+        function drawRealPixelRegion(cxNorm, cyNorm, rxNorm, ryNorm, scaleY, shiftY, offX, offY, dW, dH, tilt) {{
+          const sx = (cxNorm - rxNorm) * charImg.width;
+          const sy = (cyNorm - ryNorm) * charImg.height;
+          const sw = rxNorm * 2 * charImg.width;
+          const sh = ryNorm * 2 * charImg.height;
+
+          const dx = offX + (cxNorm - rxNorm) * dW;
+          const dy = offY + (cyNorm - ryNorm) * dH + shiftY;
+          const dw = rxNorm * 2 * dW;
+          const dh = ryNorm * 2 * dH * scaleY;
+
+          ctx.save();
+          ctx.translate(offX + dW / 2, offY + dH / 2);
+          ctx.rotate(tilt);
+          ctx.translate(-(offX + dW / 2), -(offY + dH / 2));
+
+          ctx.beginPath();
+          ctx.ellipse(dx + dw / 2, dy + (ryNorm * 2 * dH) / 2, dw * 0.5, (ryNorm * 2 * dH) * 0.5, 0, 0, Math.PI * 2);
+          ctx.clip();
+          ctx.drawImage(
+            charImg,
+            sx, sy, sw, sh,
+            dx, dy + ((ryNorm * 2 * dH) - dh) / 2, dw, dh
+          );
+          ctx.restore();
+        }}
+
         function draw(now) {{
           requestAnimationFrame(draw);
           if (!charImg.complete) return;
@@ -502,52 +531,42 @@ def render_character_stage(
           const ch = canvas.clientHeight;
           ctx.clearRect(0, 0, cw, ch);
 
-          // Exact "contain" fit so the image NEVER crops on PC, laptop, or phone
+          // Exact "contain" fit so nothing ever crops on PC, laptop, or phone
           const scale = Math.min(cw / charImg.width, ch / charImg.height);
           const drawW = charImg.width * scale;
           const drawH = charImg.height * scale;
           const offsetX = (cw - drawW) / 2;
           const offsetY = (ch - drawH) / 2;
 
-          // Lifelike breathing, gentle body/head sway & blinking
+          // Subtle lifelike breathing & upper-body micro-motion
           const t = (now - startTime) / 1000;
-          const breath = Math.sin(t * 2.1) * 1.8;
-          const swayX = Math.sin(t * 0.85) * 1.4;
-          const tilt = Math.sin(t * 0.7) * 0.0055;
+          const breath = Math.sin(t * 2.1) * 1.6;
+          const swayX = Math.sin(t * 0.85) * 1.2;
+          const tilt = Math.sin(t * 0.7) * 0.005;
+
+          const baseOffX = offsetX + swayX;
+          const baseOffY = offsetY + breath;
 
           ctx.save();
-          ctx.translate(offsetX + drawW / 2 + swayX, offsetY + drawH / 2 + breath);
+          ctx.translate(baseOffX + drawW / 2, baseOffY + drawH / 2);
           ctx.rotate(tilt);
           ctx.drawImage(charImg, -drawW / 2, -drawH / 2, drawW, drawH);
           ctx.restore();
 
-          // Natural Eye Blinking every ~3.4 seconds
-          const blinkCycle = t % 3.4;
-          if (blinkCycle > 3.22) {{
-            const blinkAmount = Math.sin(((blinkCycle - 3.22) / 0.18) * Math.PI);
+          // Real-pixel Eye Blinking (compresses the character's OWN real eye pixels, zero painted ovals)
+          const blinkCycle = t % 3.6;
+          if (blinkCycle > 3.44) {{
+            const blinkAmt = Math.sin(((blinkCycle - 3.44) / 0.16) * Math.PI);
+            const eyeScaleY = Math.max(0.18, 1.0 - blinkAmt * 0.82);
             [eyeL, eyeR].forEach((eye) => {{
-              const ex = offsetX + swayX + eye.x * drawW;
-              const ey = offsetY + breath + eye.y * drawH;
-              const er = eye.r * drawW;
-              ctx.save();
-              ctx.fillStyle = "rgba(242, 200, 182, " + (0.85 * blinkAmount) + ")";
-              ctx.beginPath();
-              ctx.ellipse(ex, ey, er * 1.15, Math.max(1.5, er * 0.75 * blinkAmount), 0, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.strokeStyle = "rgba(65, 38, 32, " + (0.75 * blinkAmount) + ")";
-              ctx.lineWidth = 1.4;
-              ctx.beginPath();
-              ctx.moveTo(ex - er, ey);
-              ctx.quadraticCurveTo(ex, ey + er * 0.35 * blinkAmount, ex + er, ey);
-              ctx.stroke();
-              ctx.restore();
+              drawRealPixelRegion(eye.x, eye.y, eye.r * 1.4, eye.r * 0.9, eyeScaleY, 0, baseOffX, baseOffY, drawW, drawH, tilt);
             }});
           }}
 
-          // Draw uploaded/edited image on the Virtual Smartphone screen if present
+          // Virtual Smartphone image overlay
           if (phoneImg && phoneImg.complete) {{
-            const px = offsetX + phoneCfg.x * drawW;
-            const py = offsetY + breath + phoneCfg.y * drawH;
+            const px = baseOffX + phoneCfg.x * drawW;
+            const py = baseOffY + phoneCfg.y * drawH;
             const pw = phoneCfg.w * drawW;
             const ph = phoneCfg.h * drawH;
             ctx.save();
@@ -565,39 +584,27 @@ def render_character_stage(
             let sum = 0;
             for (let i = 2; i < 32; i++) sum += dataArray[i];
             const avg = sum / 30;
-            targetMouth = Math.min(1, Math.max(0, (avg - 12) / 90));
+            targetMouth = Math.min(1, Math.max(0, (avg - 12) / 85));
           }}
-          mouthOpen += (targetMouth - mouthOpen) * 0.42;
+          mouthOpen += (targetMouth - mouthOpen) * 0.45;
 
-          // Animate exact character mouth & subtle jaw movement when speaking
+          // Real-pixel Lip & Chin Movement (stretches & drops the character's OWN real mouth pixels)
           if (mouthOpen > 0.04) {{
-            const mx = offsetX + mouthCfg.x * drawW;
-            const my = offsetY + breath + mouthCfg.y * drawH;
-            const mw = mouthCfg.w * drawW;
-            const mh = Math.max(2, mouthOpen * mw * 0.55);
-
-            // Subtle lower-chin drop from the original image
-            const jawShift = mouthOpen * 3.5;
-            ctx.save();
-            ctx.beginPath();
-            ctx.ellipse(mx, my + mh * 0.8 + jawShift * 0.5, mw * 0.68, mw * 0.45, 0, 0, Math.PI);
-            ctx.clip();
-            ctx.drawImage(charImg, offsetX, offsetY + breath + jawShift, drawW, drawH);
-            ctx.restore();
-
-            // Natural shaded inner mouth opening
-            ctx.save();
-            ctx.fillStyle = `rgba(72, 18, 28, ${{0.65 + mouthOpen * 0.3}})`;
-            ctx.beginPath();
-            ctx.ellipse(mx, my + mh * 0.2, mw * 0.42, mh * 0.5, 0, 0, Math.PI * 2);
-            ctx.fill();
-
-            ctx.strokeStyle = "rgba(225, 145, 138, 0.55)";
-            ctx.lineWidth = 1.2;
-            ctx.beginPath();
-            ctx.ellipse(mx, my + mh * 0.25, mw * 0.45, mh * 0.55, 0, 0.15, Math.PI - 0.15);
-            ctx.stroke();
-            ctx.restore();
+            const lipScaleY = 1.0 + mouthOpen * 0.65;
+            const jawDrop = mouthOpen * 2.5;
+            drawRealPixelRegion(
+              mouthCfg.x,
+              mouthCfg.y + 0.008,
+              mouthCfg.w * 0.95,
+              mouthCfg.w * 0.55,
+              lipScaleY,
+              jawDrop,
+              baseOffX,
+              baseOffY,
+              drawW,
+              drawH,
+              tilt
+            );
           }}
         }}
 
