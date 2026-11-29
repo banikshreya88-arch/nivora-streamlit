@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import concurrent.futures
 import io
 import json
 import os
@@ -14,20 +15,40 @@ import streamlit as st
 import streamlit.components.v1 as components
 from google import genai
 from google.genai import types
-from PIL import Image
 
 # ==========================================================
-# 1. PAGE CONFIG & THEME
+# 1. PAGE CONFIG & RESPONSIVE FULL-SCREEN STYLING
 # ==========================================================
 st.set_page_config(
-    page_title="NIVORA — 3D AI Companion",
+    page_title="NIVORA — AI Companion",
     page_icon="✨",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
+)
+
+st.markdown(
+    """
+    <style>
+      .block-container {
+        padding-top: 1.2rem !important;
+        padding-bottom: 1rem !important;
+        padding-left: 1rem !important;
+        padding-right: 1rem !important;
+        max-width: 100% !important;
+      }
+      iframe {
+        border-radius: 18px !important;
+        width: 100% !important;
+      }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 DB_PATH = "nivora_memory.db"
 LOGO_PATH = Path("assets/nivora_logo.png")
+BOY_IMG_PATH = Path("assets/boy_companion.jpg")
+GIRL_IMG_PATH = Path("assets/girl_companion.jpg")
 
 CHAT_FALLBACK_MODELS = [
     "gemini-3.8-flash",
@@ -180,7 +201,15 @@ def db_get_messages(conv_id: str):
     ]
 
 
-def db_save_message(conv_id: str, user_id: str, title_hint: str, role: str, content: str, image_b64: str | None = None, blackboard: dict | None = None):
+def db_save_message(
+    conv_id: str,
+    user_id: str,
+    title_hint: str,
+    role: str,
+    content: str,
+    image_b64: str | None = None,
+    blackboard: dict | None = None,
+):
     conn = sqlite3.connect(DB_PATH)
     now = datetime.now(timezone.utc).isoformat()
     exists = conn.execute("SELECT 1 FROM conversations WHERE id = ?", (conv_id,)).fetchone()
@@ -250,7 +279,6 @@ def call_gemini_auto(contents, config=None, is_image=False):
                 last_err = exc
                 err_str = str(exc)
                 err_lower = err_str.lower()
-                # Switch model on 404/deprecated OR 500/503 overloaded/server errors
                 if any(t in err_lower for t in ["404", "not_found", "no longer available", "deprecated", "500", "503", "unavailable", "overloaded", "internal"]):
                     rec = re.search(r"models/([a-zA-Z0-9._-]+)", err_str)
                     if rec and rec.group(1) not in tried:
@@ -286,7 +314,6 @@ def generate_voice_bytes(text: str, gender: str) -> bytes | None:
     try:
         return asyncio.run(_tts_async(text, gender))
     except RuntimeError:
-        import concurrent.futures
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
             return ex.submit(asyncio.run, _tts_async(text, gender)).result(timeout=15)
     except Exception:
@@ -294,128 +321,261 @@ def generate_voice_bytes(text: str, gender: str) -> bytes | None:
 
 
 # ==========================================================
-# 4. 3D CHARACTER SCENE HTML (Boy/Girl, Phone, Blackboard)
+# 4. FULL-SCREEN RESPONSIVE CHARACTER STAGE WITH REAL-TIME LIP-SYNC
 # ==========================================================
-def render_3d_scene(gender: str, phone_img_b64: str | None = None, walk_board: bool = False):
-    img_js = json.dumps(f"data:image/png;base64,{phone_img_b64}") if phone_img_b64 else "null"
-    walk_js = "true" if walk_board else "false"
+@st.cache_data
+def load_b64(path_str: str) -> str:
+    p = Path(path_str)
+    if not p.exists():
+        return ""
+    return base64.b64encode(p.read_bytes()).decode("utf-8")
+
+
+def render_character_stage(
+    gender: str,
+    audio_bytes: bytes | None = None,
+    phone_img_b64: str | None = None,
+):
+    img_path = str(GIRL_IMG_PATH if gender == "girl" else BOY_IMG_PATH)
+    char_b64 = load_b64(img_path)
+    if not char_b64:
+        st.warning("Character image not found in assets/.")
+        return
+
+    audio_b64 = base64.b64encode(audio_bytes).decode("utf-8") if audio_bytes else ""
+    phone_js = json.dumps(f"data:image/png;base64,{phone_img_b64}") if phone_img_b64 else "null"
+
+    # Exact mouth & virtual-phone coordinates on the original character images
+    if gender == "girl":
+        mouth_x, mouth_y, mouth_w = 0.540, 0.348, 0.042
+        phone_rect = {"x": 0.088, "y": 0.402, "w": 0.105, "h": 0.185}
+    else:
+        mouth_x, mouth_y, mouth_w = 0.486, 0.286, 0.040
+        phone_rect = {"x": 0.795, "y": 0.375, "w": 0.095, "h": 0.165}
+
     html = f"""
     <!DOCTYPE html>
     <html>
     <head>
+      <meta name="viewport" content="width=device-width, initial-scale=1.0" />
       <style>
-        html, body {{ margin:0; padding:0; overflow:hidden; background: radial-gradient(circle at 50% 30%, #17153b 0%, #090818 100%); height:100%; }}
+        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+        html, body {{
+          width: 100%;
+          height: 100%;
+          overflow: hidden;
+          background: radial-gradient(circle at 50% 35%, #161538 0%, #070614 100%);
+          font-family: system-ui, -apple-system, sans-serif;
+        }}
+        .stage {{
+          position: relative;
+          width: 100%;
+          height: 100%;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+        }}
+        canvas {{
+          width: 100%;
+          height: 100%;
+          display: block;
+        }}
+        .controls {{
+          position: absolute;
+          bottom: 12px;
+          right: 12px;
+          display: flex;
+          gap: 8px;
+          z-index: 10;
+        }}
+        .btn {{
+          background: rgba(15, 23, 42, 0.82);
+          color: #38bdf8;
+          border: 1px solid rgba(56, 189, 248, 0.45);
+          padding: 8px 14px;
+          border-radius: 999px;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+          backdrop-filter: blur(8px);
+        }}
+        .btn:hover {{
+          background: rgba(56, 189, 248, 0.2);
+        }}
       </style>
     </head>
     <body>
-      <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+      <div class="stage">
+        <canvas id="charCanvas"></canvas>
+        <div class="controls">
+          <button id="playBtn" class="btn" style="display:none;">🔊 Play Voice</button>
+        </div>
+      </div>
+
       <script>
-        const scene = new THREE.Scene();
-        const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 100);
-        camera.position.set(0, 2.0, 5.2);
-        camera.lookAt(0, 1.4, 0);
-        const renderer = new THREE.WebGLRenderer({{ antialias: true }});
-        renderer.setSize(window.innerWidth, window.innerHeight);
-        document.body.appendChild(renderer.domElement);
+        const canvas = document.getElementById("charCanvas");
+        const ctx = canvas.getContext("2d");
+        const playBtn = document.getElementById("playBtn");
 
-        scene.add(new THREE.AmbientLight(0x8899ff, 0.85));
-        const dir = new THREE.DirectionalLight(0xffffff, 1.0);
-        dir.position.set(3, 6, 5);
-        scene.add(dir);
-        const neonB = new THREE.PointLight(0x38bdf8, 2.2, 12);
-        neonB.position.set(-2.5, 2.5, 1.5);
-        scene.add(neonB);
-        const neonP = new THREE.PointLight(0xa855f7, 2.0, 12);
-        neonP.position.set(2.5, 2.5, 1.5);
-        scene.add(neonP);
+        const charImg = new Image();
+        charImg.src = "data:image/jpeg;base64,{char_b64}";
 
-        const floor = new THREE.Mesh(new THREE.PlaneGeometry(14, 12), new THREE.MeshStandardMaterial({{ color: 0x16142e }}));
-        floor.rotation.x = -Math.PI / 2;
-        scene.add(floor);
-
-        // Wall Sign
-        const sc = document.createElement('canvas'); sc.width = 1024; sc.height = 384;
-        const sx = sc.getContext('2d');
-        sx.fillStyle = '#0b1026'; sx.fillRect(0,0,1024,384);
-        sx.fillStyle = '#38bdf8'; sx.font = 'bold 74px sans-serif'; sx.textAlign = 'center';
-        sx.fillText('NIVORA AI', 512, 175);
-        sx.fillStyle = '#cbd5e1'; sx.font = '38px sans-serif';
-        sx.fillText('Always with you...', 512, 240);
-        const sign = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 1.25), new THREE.MeshBasicMaterial({{ map: new THREE.CanvasTexture(sc) }}));
-        sign.position.set(1.2, 2.7, -2.5);
-        scene.add(sign);
-
-        // Chair + Desk + Phone
-        const chairMat = new THREE.MeshStandardMaterial({{ color: 0x1e293b }});
-        const seat = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.14, 0.9), chairMat); seat.position.set(-0.25, 0.72, 0);
-        const back = new THREE.Mesh(new THREE.BoxGeometry(0.92, 1.25, 0.14), chairMat); back.position.set(-0.25, 1.38, -0.4);
-        scene.add(seat, back);
-
-        const deskTop = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.08, 0.75), new THREE.MeshStandardMaterial({{ color: 0x6b4423 }}));
-        deskTop.position.set(1.25, 0.95, 0.25);
-        scene.add(deskTop);
-
-        const phoneGroup = new THREE.Group();
-        phoneGroup.add(new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.58, 0.03), new THREE.MeshStandardMaterial({{ color: 0x0f172a }})));
-        const pc = document.createElement('canvas'); pc.width = 256; pc.height = 512;
-        const px = pc.getContext('2d');
-        px.fillStyle = '#1e1b4b'; px.fillRect(0,0,256,512);
-        px.fillStyle = '#38bdf8'; px.font = 'bold 110px sans-serif'; px.textAlign = 'center';
-        px.fillText('N', 128, 280);
-        const pTex = new THREE.CanvasTexture(pc);
-        const pScreen = new THREE.Mesh(new THREE.PlaneGeometry(0.28, 0.52), new THREE.MeshBasicMaterial({{ map: pTex }}));
-        pScreen.position.z = 0.017;
-        phoneGroup.add(pScreen);
-        phoneGroup.position.set(1.18, 1.28, 0.28);
-        phoneGroup.rotation.y = -0.35;
-        scene.add(phoneGroup);
-
-        const imgUrl = {img_js};
-        if (imgUrl) {{
-          const im = new Image();
-          im.onload = () => {{ px.drawImage(im, 0, 0, 256, 512); pTex.needsUpdate = true; }};
-          im.src = imgUrl;
+        const phoneImgSrc = {phone_js};
+        let phoneImg = null;
+        if (phoneImgSrc) {{
+          phoneImg = new Image();
+          phoneImg.src = phoneImgSrc;
         }}
 
-        // Character
-        const isGirl = "{gender}" === "girl";
-        const charRoot = new THREE.Group();
-        const skin = new THREE.MeshStandardMaterial({{ color: 0xfad4c0 }});
-        const hoodie = new THREE.MeshStandardMaterial({{ color: isGirl ? 0xf472b6 : 0x111827 }});
-        const hair = new THREE.MeshStandardMaterial({{ color: 0x1e1b18 }});
-        const torso = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.72, 0.34), hoodie); torso.position.y = 1.2;
-        const headG = new THREE.Group(); headG.position.set(0, 1.82, 0);
-        headG.add(new THREE.Mesh(new THREE.SphereGeometry(0.28, 24, 24), skin));
-        const hTop = new THREE.Mesh(new THREE.SphereGeometry(0.295, 24, 24, 0, Math.PI*2, 0, Math.PI*0.58), hair); hTop.position.y = 0.02;
-        headG.add(hTop);
-        if (isGirl) {{
-          const hBack = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.65, 0.22), hair); hBack.position.set(0, -0.18, -0.16);
-          headG.add(hBack);
-        }}
-        const eyeM = new THREE.MeshBasicMaterial({{ color: 0x111827 }});
-        const eL = new THREE.Mesh(new THREE.SphereGeometry(0.036, 12, 12), eyeM); eL.position.set(-0.095, 0.03, 0.255);
-        const eR = new THREE.Mesh(new THREE.SphereGeometry(0.036, 12, 12), eyeM); eR.position.set(0.095, 0.03, 0.255);
-        const mouth = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.025, 0.03), new THREE.MeshBasicMaterial({{ color: 0x991b1b }}));
-        mouth.position.set(0, -0.11, 0.255);
-        headG.add(eL, eR, mouth);
-        charRoot.add(torso, headG);
-        charRoot.position.set({walk_js} ? 1.8 : -0.25, 0, 0.05);
-        scene.add(charRoot);
+        const mouthCfg = {{ x: {mouth_x}, y: {mouth_y}, w: {mouth_w} }};
+        const phoneCfg = {json.dumps(phone_rect)};
 
-        const clock = new THREE.Clock();
-        function animate() {{
-          requestAnimationFrame(animate);
-          const t = clock.getElapsedTime();
-          headG.rotation.y = Math.sin(t * 0.9) * 0.1;
-          torso.position.y = 1.2 + Math.sin(t * 1.8) * 0.015;
-          renderer.render(scene, camera);
+        let mouthOpen = 0;
+        let analyser = null;
+        let dataArray = null;
+        let audioCtx = null;
+        let audioEl = null;
+        let isSpeaking = false;
+
+        function setupAudio(b64) {{
+          if (!b64) return;
+          playBtn.style.display = "inline-block";
+          audioEl = new Audio("data:audio/mp3;base64," + b64);
+          audioEl.crossOrigin = "anonymous";
+
+          const initAnalyser = () => {{
+            if (!audioCtx) {{
+              const AC = window.AudioContext || window.webkitAudioContext;
+              audioCtx = new AC();
+              const src = audioCtx.createMediaElementSource(audioEl);
+              analyser = audioCtx.createAnalyser();
+              analyser.fftSize = 256;
+              dataArray = new Uint8Array(analyser.frequencyBinCount);
+              src.connect(analyser);
+              analyser.connect(audioCtx.destination);
+            }}
+            if (audioCtx.state === "suspended") audioCtx.resume();
+          }};
+
+          const startPlay = () => {{
+            initAnalyser();
+            audioEl.currentTime = 0;
+            audioEl.play().then(() => {{
+              isSpeaking = true;
+              playBtn.textContent = "🔊 Speaking...";
+            }}).catch(() => {{
+              playBtn.textContent = "🔊 Tap to Hear Voice";
+            }});
+          }};
+
+          audioEl.onended = () => {{
+            isSpeaking = false;
+            mouthOpen = 0;
+            playBtn.textContent = "🔊 Replay Voice";
+          }};
+
+          playBtn.onclick = startPlay;
+          startPlay();
         }}
-        animate();
+
+        function resizeCanvas() {{
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          canvas.width = canvas.clientWidth * dpr;
+          canvas.height = canvas.clientHeight * dpr;
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }}
+        window.addEventListener("resize", resizeCanvas);
+        resizeCanvas();
+
+        const startTime = performance.now();
+        function draw(now) {{
+          requestAnimationFrame(draw);
+          if (!charImg.complete) return;
+
+          const cw = canvas.clientWidth;
+          const ch = canvas.clientHeight;
+          ctx.clearRect(0, 0, cw, ch);
+
+          // Exact "contain" fit so the image NEVER crops on PC, laptop, or phone
+          const scale = Math.min(cw / charImg.width, ch / charImg.height);
+          const drawW = charImg.width * scale;
+          const drawH = charImg.height * scale;
+          const offsetX = (cw - drawW) / 2;
+          const offsetY = (ch - drawH) / 2;
+
+          // Subtle lifelike breathing
+          const t = (now - startTime) / 1000;
+          const breath = Math.sin(t * 2.0) * 1.2;
+
+          ctx.drawImage(charImg, offsetX, offsetY + breath, drawW, drawH);
+
+          // Draw uploaded/edited image on the Virtual Smartphone screen if present
+          if (phoneImg && phoneImg.complete) {{
+            const px = offsetX + phoneCfg.x * drawW;
+            const py = offsetY + breath + phoneCfg.y * drawH;
+            const pw = phoneCfg.w * drawW;
+            const ph = phoneCfg.h * drawH;
+            ctx.save();
+            ctx.beginPath();
+            ctx.roundRect(px, py, pw, ph, 6);
+            ctx.clip();
+            ctx.drawImage(phoneImg, px, py, pw, ph);
+            ctx.restore();
+          }}
+
+          // Measure real-time voice amplitude for Lip-Sync
+          let targetMouth = 0;
+          if (isSpeaking && analyser && dataArray) {{
+            analyser.getByteFrequencyData(dataArray);
+            let sum = 0;
+            for (let i = 2; i < 32; i++) sum += dataArray[i];
+            const avg = sum / 30;
+            targetMouth = Math.min(1, Math.max(0, (avg - 12) / 90));
+          }}
+          mouthOpen += (targetMouth - mouthOpen) * 0.42;
+
+          // Animate exact character mouth & subtle jaw movement when speaking
+          if (mouthOpen > 0.04) {{
+            const mx = offsetX + mouthCfg.x * drawW;
+            const my = offsetY + breath + mouthCfg.y * drawH;
+            const mw = mouthCfg.w * drawW;
+            const mh = Math.max(2, mouthOpen * mw * 0.55);
+
+            // Subtle lower-chin drop from the original image
+            const jawShift = mouthOpen * 3.5;
+            ctx.save();
+            ctx.beginPath();
+            ctx.ellipse(mx, my + mh * 0.8 + jawShift * 0.5, mw * 0.68, mw * 0.45, 0, 0, Math.PI);
+            ctx.clip();
+            ctx.drawImage(charImg, offsetX, offsetY + breath + jawShift, drawW, drawH);
+            ctx.restore();
+
+            // Natural shaded inner mouth opening
+            ctx.save();
+            ctx.fillStyle = `rgba(72, 18, 28, ${{0.65 + mouthOpen * 0.3}})`;
+            ctx.beginPath();
+            ctx.ellipse(mx, my + mh * 0.2, mw * 0.42, mh * 0.5, 0, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.strokeStyle = "rgba(225, 145, 138, 0.55)";
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.ellipse(mx, my + mh * 0.25, mw * 0.45, mh * 0.55, 0, 0.15, Math.PI - 0.15);
+            ctx.stroke();
+            ctx.restore();
+          }}
+        }}
+
+        charImg.onload = () => {{
+          resizeCanvas();
+          setupAudio("{audio_b64}");
+        }};
+        requestAnimationFrame(draw);
       </script>
     </body>
     </html>
     """
-    components.html(html, height=340)
+    components.html(html, height=470)
 
 
 # ==========================================================
@@ -431,7 +591,19 @@ if user is None:
         st.title("Welcome to NIVORA")
         st.caption("Let's get to know you!")
         name_input = st.text_input("What is your name?", placeholder="Enter your name...")
-        gender_choice = st.radio("Choose Your AI Character:", ["Boy (Male Voice)", "Girl (Female Voice)"], horizontal=True)
+        c_boy, c_girl = st.columns(2)
+        with c_boy:
+            if BOY_IMG_PATH.exists():
+                st.image(str(BOY_IMG_PATH), use_container_width=True)
+        with c_girl:
+            if GIRL_IMG_PATH.exists():
+                st.image(str(GIRL_IMG_PATH), use_container_width=True)
+
+        gender_choice = st.radio(
+            "Choose Your AI Character:",
+            ["Boy (Male Voice)", "Girl (Female Voice)"],
+            horizontal=True,
+        )
         if st.button("Continue →", type="primary", use_container_width=True):
             if not name_input.strip():
                 st.warning("Please enter your name to continue.")
@@ -453,10 +625,11 @@ with st.sidebar:
     if LOGO_PATH.exists():
         st.image(str(LOGO_PATH), width=64)
     st.subheader(f"Hi, {user['name']}!")
-    st.caption(f"Companion: NIVORA ({user['character_gender'].title()})")
+    st.caption(f"NIVORA ({user['character_gender'].title()})")
 
     if st.button("➕ New Chat", use_container_width=True):
         st.session_state.conv_id = str(uuid.uuid4())
+        st.session_state["last_audio"] = None
         st.rerun()
 
     st.session_state.study_mode = st.toggle("🎓 Study Mode", value=st.session_state.study_mode)
@@ -466,6 +639,7 @@ with st.sidebar:
     for conv in db_list_conversations(user["id"]):
         if st.button(conv["title"], key=f"conv_{conv['id']}", use_container_width=True):
             st.session_state.conv_id = conv["id"]
+            st.session_state["last_audio"] = None
             st.rerun()
 
     st.divider()
@@ -478,14 +652,32 @@ with st.sidebar:
                 db_delete_memory(m["id"])
                 st.rerun()
 
+    with st.expander("⚙️ Switch Character"):
+        new_g = st.radio(
+            "Character",
+            ["boy", "girl"],
+            index=0 if user["character_gender"] == "boy" else 1,
+            format_func=lambda x: "Boy (Male Voice)" if x == "boy" else "Girl (Female Voice)",
+        )
+        if st.button("Update Character"):
+            conn = sqlite3.connect(DB_PATH)
+            conn.execute("UPDATE users SET character_gender = ? WHERE id = ?", (new_g, user["id"]))
+            conn.commit()
+            conn.close()
+            st.rerun()
+
 # ==========================================================
-# 7. MAIN INTERFACE (3D Character + Chat + Voice + Blackboard)
+# 7. MAIN INTERFACE (Exact Full-Screen Character + Lip-Sync + Chat + Blackboard)
 # ==========================================================
 msgs = db_get_messages(st.session_state.conv_id)
 last_img = next((m["image_b64"] for m in reversed(msgs) if m.get("image_b64")), None)
 last_bb = next((m["blackboard"] for m in reversed(msgs) if m.get("blackboard")), None)
 
-render_3d_scene(user["character_gender"], phone_img_b64=last_img, walk_board=bool(last_bb))
+render_character_stage(
+    user["character_gender"],
+    audio_bytes=st.session_state.get("last_audio"),
+    phone_img_b64=last_img,
+)
 
 if last_bb:
     with st.expander(f"🧑‍🏫 Interactive Blackboard: {last_bb.get('title', 'Lesson')}", expanded=True):
@@ -500,9 +692,6 @@ for m in msgs:
         st.write(m["content"])
         if m.get("image_b64"):
             st.image(base64.b64decode(m["image_b64"]), width=260)
-
-if st.session_state.get("last_audio"):
-    st.audio(st.session_state["last_audio"], format="audio/mp3", autoplay=True)
 
 uploaded = st.file_uploader("Upload Image (Vision / Edit)", type=["png", "jpg", "jpeg", "webp"], label_visibility="collapsed")
 prompt = st.chat_input("Ask Anything...")
