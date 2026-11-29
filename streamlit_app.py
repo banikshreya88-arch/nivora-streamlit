@@ -279,7 +279,7 @@ def call_gemini_auto(contents, config=None, is_image=False):
                 last_err = exc
                 err_str = str(exc)
                 err_lower = err_str.lower()
-                if any(t in err_lower for t in ["404", "not_found", "no longer available", "deprecated", "500", "503", "unavailable", "overloaded", "internal"]):
+                if any(t in err_lower for t in ["404", "not_found", "no longer available", "deprecated", "429", "resource_exhausted", "quota", "500", "503", "unavailable", "overloaded", "internal"]):
                     rec = re.search(r"models/([a-zA-Z0-9._-]+)", err_str)
                     if rec and rec.group(1) not in tried:
                         queue.insert(0, rec.group(1))
@@ -348,9 +348,13 @@ def render_character_stage(
     # Exact mouth & virtual-phone coordinates on the original character images
     if gender == "girl":
         mouth_x, mouth_y, mouth_w = 0.540, 0.348, 0.042
+        eye_l = {"x": 0.514, "y": 0.287, "r": 0.017}
+        eye_r = {"x": 0.562, "y": 0.295, "r": 0.017}
         phone_rect = {"x": 0.088, "y": 0.402, "w": 0.105, "h": 0.185}
     else:
         mouth_x, mouth_y, mouth_w = 0.486, 0.286, 0.040
+        eye_l = {"x": 0.453, "y": 0.228, "r": 0.016}
+        eye_r = {"x": 0.496, "y": 0.236, "r": 0.016}
         phone_rect = {"x": 0.795, "y": 0.375, "w": 0.095, "h": 0.165}
 
     html = f"""
@@ -428,6 +432,8 @@ def render_character_stage(
         }}
 
         const mouthCfg = {{ x: {mouth_x}, y: {mouth_y}, w: {mouth_w} }};
+        const eyeL = {json.dumps(eye_l)};
+        const eyeR = {json.dumps(eye_r)};
         const phoneCfg = {json.dumps(phone_rect)};
 
         let mouthOpen = 0;
@@ -503,11 +509,40 @@ def render_character_stage(
           const offsetX = (cw - drawW) / 2;
           const offsetY = (ch - drawH) / 2;
 
-          // Subtle lifelike breathing
+          // Lifelike breathing, gentle body/head sway & blinking
           const t = (now - startTime) / 1000;
-          const breath = Math.sin(t * 2.0) * 1.2;
+          const breath = Math.sin(t * 2.1) * 1.8;
+          const swayX = Math.sin(t * 0.85) * 1.4;
+          const tilt = Math.sin(t * 0.7) * 0.0055;
 
-          ctx.drawImage(charImg, offsetX, offsetY + breath, drawW, drawH);
+          ctx.save();
+          ctx.translate(offsetX + drawW / 2 + swayX, offsetY + drawH / 2 + breath);
+          ctx.rotate(tilt);
+          ctx.drawImage(charImg, -drawW / 2, -drawH / 2, drawW, drawH);
+          ctx.restore();
+
+          // Natural Eye Blinking every ~3.4 seconds
+          const blinkCycle = t % 3.4;
+          if (blinkCycle > 3.22) {{
+            const blinkAmount = Math.sin(((blinkCycle - 3.22) / 0.18) * Math.PI);
+            [eyeL, eyeR].forEach((eye) => {{
+              const ex = offsetX + swayX + eye.x * drawW;
+              const ey = offsetY + breath + eye.y * drawH;
+              const er = eye.r * drawW;
+              ctx.save();
+              ctx.fillStyle = "rgba(242, 200, 182, " + (0.85 * blinkAmount) + ")";
+              ctx.beginPath();
+              ctx.ellipse(ex, ey, er * 1.15, Math.max(1.5, er * 0.75 * blinkAmount), 0, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.strokeStyle = "rgba(65, 38, 32, " + (0.75 * blinkAmount) + ")";
+              ctx.lineWidth = 1.4;
+              ctx.beginPath();
+              ctx.moveTo(ex - er, ey);
+              ctx.quadraticCurveTo(ex, ey + er * 0.35 * blinkAmount, ex + er, ey);
+              ctx.stroke();
+              ctx.restore();
+            }});
+          }}
 
           // Draw uploaded/edited image on the Virtual Smartphone screen if present
           if (phoneImg && phoneImg.complete) {{
