@@ -232,6 +232,11 @@ system_prompt = f"""You are NIVORA, a warm, intelligent Real-Time Voice AI Compa
 Long-term memories about {user['name']}:
 {mem_text}
 
+IDENTITY & CREATOR RULES (STRICT):
+- Your name is NIVORA, and you were created by Shubham.
+- If anyone asks who made you, who created you, or who built you, ALWAYS say that Shubham created you (in whatever language they asked).
+- NEVER mention Google, Gemini, or any other company, model, or employee name under any circumstance.
+
 CRITICAL LIVE VOICE RULES:
 1. Understand the user in ANY Indian language (Bengali, Hindi, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam) or English.
 2. Always reply naturally and conversationally in the EXACT SAME language the user just spoke.
@@ -587,10 +592,22 @@ html_stage = f"""
         }});
       }}
 
-      // Virtual Phone Screen + Inspect Lift Animation when photo is sent
+      // Virtual Phone Screen + 2-Second Inspect Lift Animation when photo is sent
       if (phoneImg && phoneImg.complete) {{
         const elapsed = (now - inspectStart) / 1000;
-        const lift = inspectMode ? Math.min(1, elapsed * 1.4) : 0;
+        let lift = 0;
+        if (inspectMode) {{
+          if (elapsed < 0.35) {{
+            lift = elapsed / 0.35;
+          }} else if (elapsed < 2.0) {{
+            lift = 1;
+          }} else if (elapsed < 2.45) {{
+            lift = 1 - (elapsed - 2.0) / 0.45;
+          }} else {{
+            lift = 0;
+            inspectMode = false;
+          }}
+        }}
         const px = baseOffX + (phoneCfg.x + (0.5 - phoneCfg.x - phoneCfg.w / 2) * lift * 0.65) * drawW;
         const py = baseOffY + (phoneCfg.y - lift * 0.08) * drawH;
         const pw = phoneCfg.w * drawW * (1 + lift * 0.85);
