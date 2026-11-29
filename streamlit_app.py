@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import concurrent.futures
+import hashlib
 import io
 import json
 import os
@@ -17,10 +18,10 @@ from google import genai
 from google.genai import types
 
 # ==========================================================
-# 1. PAGE CONFIG & RESPONSIVE FULL-SCREEN STYLING
+# 1. PAGE CONFIG & FULL-SCREEN VOICE-FIRST STYLING
 # ==========================================================
 st.set_page_config(
-    page_title="NIVORA — AI Companion",
+    page_title="NIVORA — Voice AI Companion",
     page_icon="✨",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -29,16 +30,22 @@ st.set_page_config(
 st.markdown(
     """
     <style>
+      #MainMenu, footer, header { visibility: hidden; height: 0; }
       .block-container {
-        padding-top: 1.2rem !important;
-        padding-bottom: 1rem !important;
-        padding-left: 1rem !important;
-        padding-right: 1rem !important;
+        padding: 0.4rem 0.6rem 0.6rem 0.6rem !important;
         max-width: 100% !important;
       }
       iframe {
-        border-radius: 18px !important;
+        border-radius: 16px !important;
         width: 100% !important;
+      }
+      /* Compact '+' uploader styling */
+      [data-testid="stFileUploader"] section {
+        padding: 0.25rem 0.5rem !important;
+        min-height: 44px !important;
+      }
+      [data-testid="stFileUploader"] section > div {
+        display: none;
       }
     </style>
     """,
@@ -63,8 +70,20 @@ IMAGE_FALLBACK_MODELS = [
     "gemini-2.5-flash-image",
 ]
 
+VOICE_MAP = {
+    "en": ("en-US-AndrewNeural", "en-US-AvaNeural"),
+    "bn": ("bn-IN-BashkarNeural", "bn-IN-TanishaaNeural"),
+    "hi": ("hi-IN-MadhurNeural", "hi-IN-SwaraNeural"),
+    "ta": ("ta-IN-ValluvarNeural", "ta-IN-PallaviNeural"),
+    "te": ("te-IN-MohanNeural", "te-IN-ShrutiNeural"),
+    "mr": ("mr-IN-ManoharNeural", "mr-IN-AarohiNeural"),
+    "gu": ("gu-IN-NiranjanNeural", "gu-IN-DhwaniNeural"),
+    "kn": ("kn-IN-GaganNeural", "kn-IN-SapnaNeural"),
+    "ml": ("ml-IN-MidhunNeural", "ml-IN-SobhanaNeural"),
+}
+
 # ==========================================================
-# 2. DATABASE (Users, Conversations, Messages, Memories)
+# 2. DATABASE (Users & Long-Term Memory)
 # ==========================================================
 def init_db():
     conn = sqlite3.connect(DB_PATH)
@@ -74,26 +93,6 @@ def init_db():
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
             character_gender TEXT NOT NULL,
-            voice_enabled INTEGER DEFAULT 1,
-            created_at TEXT
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS conversations (
-            id TEXT PRIMARY KEY,
-            user_id TEXT,
-            title TEXT,
-            updated_at TEXT
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS messages (
-            id TEXT PRIMARY KEY,
-            conversation_id TEXT,
-            role TEXT,
-            content TEXT,
-            image_b64 TEXT,
-            blackboard_json TEXT,
             created_at TEXT
         )
     """)
@@ -116,10 +115,10 @@ init_db()
 
 def db_get_user():
     conn = sqlite3.connect(DB_PATH)
-    row = conn.execute("SELECT id, name, character_gender, voice_enabled FROM users LIMIT 1").fetchone()
+    row = conn.execute("SELECT id, name, character_gender FROM users LIMIT 1").fetchone()
     conn.close()
     if row:
-        return {"id": row[0], "name": row[1], "character_gender": row[2], "voice_enabled": bool(row[3])}
+        return {"id": row[0], "name": row[1], "character_gender": row[2]}
     return None
 
 
@@ -129,7 +128,7 @@ def db_save_user(name: str, gender: str):
     now = datetime.now(timezone.utc).isoformat()
     conn.execute("DELETE FROM users")
     conn.execute(
-        "INSERT INTO users (id, name, character_gender, voice_enabled, created_at) VALUES (?, ?, ?, 1, ?)",
+        "INSERT INTO users (id, name, character_gender, created_at) VALUES (?, ?, ?, ?)",
         (uid, name.strip(), gender, now),
     )
     conn.execute(
@@ -144,11 +143,11 @@ def db_save_user(name: str, gender: str):
 def db_list_memories(user_id: str):
     conn = sqlite3.connect(DB_PATH)
     rows = conn.execute(
-        "SELECT id, category, content, importance FROM memories WHERE user_id = ? ORDER BY importance DESC, created_at DESC",
+        "SELECT id, category, content FROM memories WHERE user_id = ? ORDER BY importance DESC, created_at DESC",
         (user_id,),
     ).fetchall()
     conn.close()
-    return [{"id": r[0], "category": r[1], "content": r[2], "importance": r[3]} for r in rows]
+    return [{"id": r[0], "category": r[1], "content": r[2]} for r in rows]
 
 
 def db_add_memory(user_id: str, category: str, content: str, importance: int = 4):
@@ -169,61 +168,6 @@ def db_add_memory(user_id: str, category: str, content: str, importance: int = 4
 def db_delete_memory(mem_id: str):
     conn = sqlite3.connect(DB_PATH)
     conn.execute("DELETE FROM memories WHERE id = ?", (mem_id,))
-    conn.commit()
-    conn.close()
-
-
-def db_list_conversations(user_id: str):
-    conn = sqlite3.connect(DB_PATH)
-    rows = conn.execute(
-        "SELECT id, title, updated_at FROM conversations WHERE user_id = ? ORDER BY updated_at DESC",
-        (user_id,),
-    ).fetchall()
-    conn.close()
-    return [{"id": r[0], "title": r[1], "updated_at": r[2]} for r in rows]
-
-
-def db_get_messages(conv_id: str):
-    conn = sqlite3.connect(DB_PATH)
-    rows = conn.execute(
-        "SELECT role, content, image_b64, blackboard_json FROM messages WHERE conversation_id = ? ORDER BY created_at ASC",
-        (conv_id,),
-    ).fetchall()
-    conn.close()
-    return [
-        {
-            "role": r[0],
-            "content": r[1],
-            "image_b64": r[2],
-            "blackboard": json.loads(r[3]) if r[3] else None,
-        }
-        for r in rows
-    ]
-
-
-def db_save_message(
-    conv_id: str,
-    user_id: str,
-    title_hint: str,
-    role: str,
-    content: str,
-    image_b64: str | None = None,
-    blackboard: dict | None = None,
-):
-    conn = sqlite3.connect(DB_PATH)
-    now = datetime.now(timezone.utc).isoformat()
-    exists = conn.execute("SELECT 1 FROM conversations WHERE id = ?", (conv_id,)).fetchone()
-    if not exists:
-        conn.execute(
-            "INSERT INTO conversations (id, user_id, title, updated_at) VALUES (?, ?, ?, ?)",
-            (conv_id, user_id, title_hint[:45], now),
-        )
-    else:
-        conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conv_id))
-    conn.execute(
-        "INSERT INTO messages (id, conversation_id, role, content, image_b64, blackboard_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (str(uuid.uuid4()), conv_id, role, content, image_b64, json.dumps(blackboard) if blackboard else None, now),
-    )
     conn.commit()
     conn.close()
 
@@ -279,7 +223,14 @@ def call_gemini_auto(contents, config=None, is_image=False):
                 last_err = exc
                 err_str = str(exc)
                 err_lower = err_str.lower()
-                if any(t in err_lower for t in ["404", "not_found", "no longer available", "deprecated", "429", "resource_exhausted", "quota", "500", "503", "unavailable", "overloaded", "internal"]):
+                if any(
+                    t in err_lower
+                    for t in [
+                        "404", "not_found", "no longer available", "deprecated",
+                        "429", "resource_exhausted", "quota",
+                        "500", "503", "unavailable", "overloaded", "internal",
+                    ]
+                ):
                     rec = re.search(r"models/([a-zA-Z0-9._-]+)", err_str)
                     if rec and rec.group(1) not in tried:
                         queue.insert(0, rec.group(1))
@@ -299,9 +250,10 @@ def call_gemini_auto(contents, config=None, is_image=False):
     raise last_err or RuntimeError("Gemini call failed.")
 
 
-async def _tts_async(text: str, gender: str) -> bytes:
+async def _tts_async(text: str, gender: str, lang: str = "en") -> bytes:
     clean = re.sub(r"[*_`#>\[\]]", "", text).strip() or "Ready."
-    voice = "en-US-AndrewNeural" if gender == "boy" else "en-US-AvaNeural"
+    male_v, female_v = VOICE_MAP.get(lang, VOICE_MAP["en"])
+    voice = male_v if gender == "boy" else female_v
     comm = edge_tts.Communicate(clean, voice=voice)
     buf = io.BytesIO()
     async for chunk in comm.stream():
@@ -310,18 +262,18 @@ async def _tts_async(text: str, gender: str) -> bytes:
     return buf.getvalue()
 
 
-def generate_voice_bytes(text: str, gender: str) -> bytes | None:
+def generate_voice_bytes(text: str, gender: str, lang: str = "en") -> bytes | None:
     try:
-        return asyncio.run(_tts_async(text, gender))
+        return asyncio.run(_tts_async(text, gender, lang))
     except RuntimeError:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            return ex.submit(asyncio.run, _tts_async(text, gender)).result(timeout=15)
+            return ex.submit(asyncio.run, _tts_async(text, gender, lang)).result(timeout=15)
     except Exception:
         return None
 
 
 # ==========================================================
-# 4. FULL-SCREEN RESPONSIVE CHARACTER STAGE WITH REAL-TIME LIP-SYNC
+# 4. FULL-SCREEN CHARACTER STAGE (NO TEXT CHAT, REAL-PIXEL BLINK & LIP-SYNC)
 # ==========================================================
 @st.cache_data
 def load_b64(path_str: str) -> str:
@@ -335,6 +287,8 @@ def render_character_stage(
     gender: str,
     audio_bytes: bytes | None = None,
     phone_img_b64: str | None = None,
+    inspect_phone: bool = False,
+    muted: bool = False,
 ):
     img_path = str(GIRL_IMG_PATH if gender == "girl" else BOY_IMG_PATH)
     char_b64 = load_b64(img_path)
@@ -342,10 +296,10 @@ def render_character_stage(
         st.warning("Character image not found in assets/.")
         return
 
-    audio_b64 = base64.b64encode(audio_bytes).decode("utf-8") if audio_bytes else ""
+    audio_b64 = "" if (muted or not audio_bytes) else base64.b64encode(audio_bytes).decode("utf-8")
     phone_js = json.dumps(f"data:image/png;base64,{phone_img_b64}") if phone_img_b64 else "null"
+    inspect_js = "true" if inspect_phone else "false"
 
-    # Exact mouth & virtual-phone coordinates on the original character images
     if gender == "girl":
         mouth_x, mouth_y, mouth_w = 0.540, 0.348, 0.042
         eye_l = {"x": 0.514, "y": 0.287, "r": 0.017}
@@ -388,14 +342,12 @@ def render_character_stage(
           position: absolute;
           bottom: 12px;
           right: 12px;
-          display: flex;
-          gap: 8px;
           z-index: 10;
         }}
         .btn {{
-          background: rgba(15, 23, 42, 0.82);
+          background: rgba(15, 23, 42, 0.84);
           color: #38bdf8;
-          border: 1px solid rgba(56, 189, 248, 0.45);
+          border: 1px solid rgba(56, 189, 248, 0.5);
           padding: 8px 14px;
           border-radius: 999px;
           font-size: 13px;
@@ -403,16 +355,13 @@ def render_character_stage(
           cursor: pointer;
           backdrop-filter: blur(8px);
         }}
-        .btn:hover {{
-          background: rgba(56, 189, 248, 0.2);
-        }}
       </style>
     </head>
     <body>
       <div class="stage">
         <canvas id="charCanvas"></canvas>
         <div class="controls">
-          <button id="playBtn" class="btn" style="display:none;">🔊 Play Voice</button>
+          <button id="playBtn" class="btn" style="display:none;">🔊 Tap to Hear</button>
         </div>
       </div>
 
@@ -435,6 +384,7 @@ def render_character_stage(
         const eyeL = {json.dumps(eye_l)};
         const eyeR = {json.dumps(eye_r)};
         const phoneCfg = {json.dumps(phone_rect)};
+        const inspectMode = {inspect_js};
 
         let mouthOpen = 0;
         let analyser = null;
@@ -477,7 +427,7 @@ def render_character_stage(
           audioEl.onended = () => {{
             isSpeaking = false;
             mouthOpen = 0;
-            playBtn.textContent = "🔊 Replay Voice";
+            playBtn.textContent = "🔊 Replay";
           }};
 
           playBtn.onclick = startPlay;
@@ -495,7 +445,6 @@ def render_character_stage(
 
         const startTime = performance.now();
 
-        // Helper: warps a soft-feathered horizontal/rectangular region of the REAL image pixels
         function drawRealPixelRegion(cxNorm, cyNorm, rxNorm, ryNorm, scaleY, shiftY, offX, offY, dW, dH, tilt) {{
           const sx = (cxNorm - rxNorm) * charImg.width;
           const sy = (cyNorm - ryNorm) * charImg.height;
@@ -531,14 +480,12 @@ def render_character_stage(
           const ch = canvas.clientHeight;
           ctx.clearRect(0, 0, cw, ch);
 
-          // Exact "contain" fit so nothing ever crops on PC, laptop, or phone
           const scale = Math.min(cw / charImg.width, ch / charImg.height);
           const drawW = charImg.width * scale;
           const drawH = charImg.height * scale;
           const offsetX = (cw - drawW) / 2;
           const offsetY = (ch - drawH) / 2;
 
-          // Subtle lifelike breathing & upper-body micro-motion
           const t = (now - startTime) / 1000;
           const breath = Math.sin(t * 2.1) * 1.6;
           const swayX = Math.sin(t * 0.85) * 1.2;
@@ -553,23 +500,34 @@ def render_character_stage(
           ctx.drawImage(charImg, -drawW / 2, -drawH / 2, drawW, drawH);
           ctx.restore();
 
-          // Real-pixel Eye Blinking (compresses the character's OWN real eye pixels, zero painted ovals)
-          const blinkCycle = t % 3.6;
-          if (blinkCycle > 3.44) {{
-            const blinkAmt = Math.sin(((blinkCycle - 3.44) / 0.16) * Math.PI);
+          // Real-pixel Eye Blinking (more frequent when inspecting a photo)
+          const blinkPeriod = inspectMode ? 2.2 : 3.6;
+          const blinkCycle = t % blinkPeriod;
+          if (blinkCycle > blinkPeriod - 0.16) {{
+            const blinkAmt = Math.sin(((blinkCycle - (blinkPeriod - 0.16)) / 0.16) * Math.PI);
             const eyeScaleY = Math.max(0.18, 1.0 - blinkAmt * 0.82);
             [eyeL, eyeR].forEach((eye) => {{
               drawRealPixelRegion(eye.x, eye.y, eye.r * 1.4, eye.r * 0.9, eyeScaleY, 0, baseOffX, baseOffY, drawW, drawH, tilt);
             }});
           }}
 
-          // Virtual Smartphone image overlay
+          // Virtual Phone Screen + Inspect Lift Animation when photo is sent
           if (phoneImg && phoneImg.complete) {{
-            const px = baseOffX + phoneCfg.x * drawW;
-            const py = baseOffY + phoneCfg.y * drawH;
-            const pw = phoneCfg.w * drawW;
-            const ph = phoneCfg.h * drawH;
+            const lift = inspectMode ? Math.min(1, t * 0.8) : 0;
+            const px = baseOffX + (phoneCfg.x + (0.5 - phoneCfg.x - phoneCfg.w / 2) * lift * 0.65) * drawW;
+            const py = baseOffY + (phoneCfg.y - lift * 0.08) * drawH;
+            const pw = phoneCfg.w * drawW * (1 + lift * 0.85);
+            const ph = phoneCfg.h * drawH * (1 + lift * 0.85);
+
             ctx.save();
+            ctx.fillStyle = "rgba(10, 15, 35, 0.95)";
+            ctx.beginPath();
+            ctx.roundRect(px - 4, py - 6, pw + 8, ph + 12, 10);
+            ctx.fill();
+            ctx.strokeStyle = "rgba(56, 189, 248, 0.8)";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
             ctx.beginPath();
             ctx.roundRect(px, py, pw, ph, 6);
             ctx.clip();
@@ -577,7 +535,7 @@ def render_character_stage(
             ctx.restore();
           }}
 
-          // Measure real-time voice amplitude for Lip-Sync
+          // Real-time Audio-Driven Lip-Sync
           let targetMouth = 0;
           if (isSpeaking && analyser && dataArray) {{
             analyser.getByteFrequencyData(dataArray);
@@ -588,7 +546,6 @@ def render_character_stage(
           }}
           mouthOpen += (targetMouth - mouthOpen) * 0.45;
 
-          // Real-pixel Lip & Chin Movement (stretches & drops the character's OWN real mouth pixels)
           if (mouthOpen > 0.04) {{
             const lipScaleY = 1.0 + mouthOpen * 0.65;
             const jawDrop = mouthOpen * 2.5;
@@ -617,7 +574,7 @@ def render_character_stage(
     </body>
     </html>
     """
-    components.html(html, height=470)
+    components.html(html, height=540)
 
 
 # ==========================================================
@@ -656,12 +613,18 @@ if user is None:
     st.stop()
 
 # ==========================================================
-# 6. SIDEBAR (New Chat, History, Memories, Profile, Settings)
+# 6. SIDEBAR (Memories, Character Switch, Study Mode)
 # ==========================================================
-if "conv_id" not in st.session_state:
-    st.session_state.conv_id = str(uuid.uuid4())
-if "study_mode" not in st.session_state:
-    st.session_state.study_mode = False
+if "muted" not in st.session_state:
+    st.session_state.muted = False
+if "last_audio" not in st.session_state:
+    st.session_state.last_audio = None
+if "last_phone_img" not in st.session_state:
+    st.session_state.last_phone_img = None
+if "blackboard" not in st.session_state:
+    st.session_state.blackboard = None
+if "last_audio_hash" not in st.session_state:
+    st.session_state.last_audio_hash = None
 
 with st.sidebar:
     if LOGO_PATH.exists():
@@ -669,22 +632,6 @@ with st.sidebar:
     st.subheader(f"Hi, {user['name']}!")
     st.caption(f"NIVORA ({user['character_gender'].title()})")
 
-    if st.button("➕ New Chat", use_container_width=True):
-        st.session_state.conv_id = str(uuid.uuid4())
-        st.session_state["last_audio"] = None
-        st.rerun()
-
-    st.session_state.study_mode = st.toggle("🎓 Study Mode", value=st.session_state.study_mode)
-
-    st.divider()
-    st.markdown("**💬 Chat History**")
-    for conv in db_list_conversations(user["id"]):
-        if st.button(conv["title"], key=f"conv_{conv['id']}", use_container_width=True):
-            st.session_state.conv_id = conv["id"]
-            st.session_state["last_audio"] = None
-            st.rerun()
-
-    st.divider()
     with st.expander("🧠 Saved Memories"):
         mems = db_list_memories(user["id"])
         for m in mems:
@@ -709,97 +656,121 @@ with st.sidebar:
             st.rerun()
 
 # ==========================================================
-# 7. MAIN INTERFACE (Exact Full-Screen Character + Lip-Sync + Chat + Blackboard)
+# 7. FULL-SCREEN CHARACTER + BLACKBOARD + VOICE-ONLY BAR
 # ==========================================================
-msgs = db_get_messages(st.session_state.conv_id)
-last_img = next((m["image_b64"] for m in reversed(msgs) if m.get("image_b64")), None)
-last_bb = next((m["blackboard"] for m in reversed(msgs) if m.get("blackboard")), None)
+if st.session_state.blackboard:
+    bb = st.session_state.blackboard
+    c_bb, c_close = st.columns([6, 1])
+    c_bb.markdown(f"### 🧑‍🏫 Blackboard: {bb.get('title', 'Study Topic')}")
+    if c_close.button("✖ Close Board", use_container_width=True):
+        st.session_state.blackboard = None
+        st.rerun()
+    st.markdown(
+        f"""
+        <div style="background:#0a2a1e;border:6px solid #5c3a21;border-radius:14px;padding:18px;color:#e2f5ea;">
+          <p style="font-size:16px;font-weight:600;">{bb.get('summary', '')}</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    for eq in bb.get("equations", []):
+        st.code(eq)
+    for s in bb.get("steps", []):
+        st.markdown(f"**Step {s.get('step_number')}: {s.get('heading')}** — {s.get('explanation')}")
 
 render_character_stage(
     user["character_gender"],
-    audio_bytes=st.session_state.get("last_audio"),
-    phone_img_b64=last_img,
+    audio_bytes=st.session_state.last_audio,
+    phone_img_b64=st.session_state.last_phone_img,
+    inspect_phone=bool(st.session_state.last_phone_img),
+    muted=st.session_state.muted,
 )
 
-if last_bb:
-    with st.expander(f"🧑‍🏫 Interactive Blackboard: {last_bb.get('title', 'Lesson')}", expanded=True):
-        st.info(last_bb.get("summary", ""))
-        for eq in last_bb.get("equations", []):
-            st.code(eq)
-        for s in last_bb.get("steps", []):
-            st.markdown(f"**Step {s.get('step_number')}: {s.get('heading')}** — {s.get('explanation')}")
+# Minimal Voice-First Bottom Control Bar: '+' | Direct Voice Mic | Mute/Unmute
+col_plus, col_mic, col_mute = st.columns([1, 5, 1])
 
-for m in msgs:
-    with st.chat_message(m["role"]):
-        st.write(m["content"])
-        if m.get("image_b64"):
-            st.image(base64.b64decode(m["image_b64"]), width=260)
-
-uploaded = st.file_uploader("Upload Image (Vision / Edit)", type=["png", "jpg", "jpeg", "webp"], label_visibility="collapsed")
-prompt = st.chat_input("Ask Anything...")
-
-if prompt:
-    img_bytes = uploaded.read() if uploaded else None
-    img_b64 = base64.b64encode(img_bytes).decode() if img_bytes else None
-
-    db_save_message(st.session_state.conv_id, user["id"], prompt, "user", prompt, image_b64=img_b64)
-
-    mems = db_list_memories(user["id"])
-    mem_text = "\n".join(f"- {m['content']}" for m in mems[:10])
-    trigger_bb = st.session_state.study_mode or ("don't understand" in prompt.lower()) or ("blackboard" in prompt.lower())
-
-    bb_hint = (
-        'Explain step-by-step. If the user is confused, append <BLACKBOARD_JSON>{"title":"...","summary":"...","equations":[],"steps":[{"step_number":1,"heading":"...","explanation":"..."}]}</BLACKBOARD_JSON> at the end.'
-        if trigger_bb
-        else ""
+with col_plus:
+    uploaded_img = st.file_uploader(
+        "+",
+        type=["png", "jpg", "jpeg", "webp"],
+        key="plus_uploader",
     )
-    sys_prompt = f"""You are NIVORA, a warm, intelligent 3D AI Companion talking to {user['name']}.
+
+with col_mic:
+    voice_input = st.audio_input("Speak to NIVORA", label_visibility="collapsed")
+
+with col_mute:
+    mute_label = "🔇 Unmute" if st.session_state.muted else "🔊 Mute"
+    if st.button(mute_label, use_container_width=True):
+        st.session_state.muted = not st.session_state.muted
+        st.rerun()
+
+# Handle Direct Voice-to-Voice (with optional '+' image!)
+if voice_input is not None:
+    audio_in_bytes = voice_input.read()
+    in_hash = hashlib.md5(audio_in_bytes).hexdigest()
+
+    if in_hash != st.session_state.last_audio_hash:
+        st.session_state.last_audio_hash = in_hash
+
+        img_bytes = uploaded_img.read() if uploaded_img else None
+        if img_bytes:
+            st.session_state.last_phone_img = base64.b64encode(img_bytes).decode()
+
+        mems = db_list_memories(user["id"])
+        mem_text = "\n".join(f"- {m['content']}" for m in mems[:12])
+
+        sys_prompt = f"""You are NIVORA, a warm, intelligent 3D AI Voice Companion talking directly to {user['name']}.
 Long-term memories about {user['name']}:
 {mem_text}
-{bb_hint}"""
 
-    with st.spinner("NIVORA is thinking..."):
-        try:
-            parts = [types.Part.from_text(text=prompt)]
-            if img_bytes:
-                parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+CRITICAL VOICE & MULTILINGUAL RULES:
+1. Understand the user's spoken audio in ANY Indian language (Bengali, Hindi, Tamil, Telugu, Marathi, Gujarati, etc.) or English.
+2. Reply naturally in the EXACT SAME language the user spoke, using conversational spoken sentences (no markdown bullets or asterisks).
+3. Always prefix your response with a language tag: <LANG>bn</LANG> (or hi, en, ta, te, mr, gu, kn, ml).
+4. If the user asks to explain a study topic, math, science, or says they don't understand (or asks to show on the board), append:
+   <BLACKBOARD_JSON>{{"title":"Topic","summary":"Clear summary","equations":["..."],"steps":[{{"step_number":1,"heading":"Step","explanation":"Explanation in user's language"}}]}}</BLACKBOARD_JSON>
+   AND explain the entire topic aloud in your voice response!
+5. If the user shared a personal fact/preference, append <MEMORY>standalone fact in English</MEMORY> at the end so it is saved forever.
+"""
 
-            is_edit = bool(img_bytes and any(k in prompt.lower() for k in ["edit", "background", "remove", "add", "enhance", "restore"]))
-            is_gen = bool(not img_bytes and any(k in prompt.lower() for k in ["generate an image", "create a picture", "make an image", "draw a picture"]))
+        with st.spinner("NIVORA is listening..."):
+            try:
+                parts = [types.Part.from_bytes(data=audio_in_bytes, mime_type="audio/wav")]
+                if img_bytes:
+                    parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
 
-            out_img_b64 = None
-            bb_data = None
-            if is_edit or is_gen:
-                resp = call_gemini_auto(parts, config=types.GenerateContentConfig(response_modalities=["IMAGE", "TEXT"]), is_image=True)
-                reply_text = f"{user['name']}, here is your image!"
-                if resp.candidates:
-                    for p_item in resp.candidates[0].content.parts:
-                        if getattr(p_item, "inline_data", None) and p_item.inline_data.data:
-                            out_img_b64 = base64.b64encode(p_item.inline_data.data).decode()
-                        elif getattr(p_item, "text", None):
-                            reply_text = p_item.text.strip()
-            else:
                 resp = call_gemini_auto(
                     [types.Content(role="user", parts=parts)],
                     config=types.GenerateContentConfig(system_instruction=sys_prompt, temperature=0.7),
                     is_image=False,
                 )
-                reply_text = (resp.text or "").strip()
-                bb_match = re.search(r"<BLACKBOARD_JSON>\s*(.*?)\s*</BLACKBOARD_JSON>", reply_text, re.DOTALL)
+                raw_reply = (resp.text or "").strip()
+
+                # Extract Language tag
+                lang_match = re.search(r"<LANG>([a-z]{2})</LANG>", raw_reply)
+                detected_lang = lang_match.group(1) if lang_match else "en"
+                clean_reply = re.sub(r"<LANG>.*?</LANG>", "", raw_reply).strip()
+
+                # Extract Memory tag
+                mem_match = re.search(r"<MEMORY>(.*?)</MEMORY>", clean_reply, re.DOTALL)
+                if mem_match:
+                    db_add_memory(user["id"], "fact", mem_match.group(1).strip())
+                clean_reply = re.sub(r"<MEMORY>.*?</MEMORY>", "", clean_reply, flags=re.DOTALL).strip()
+
+                # Extract Blackboard JSON
+                bb_match = re.search(r"<BLACKBOARD_JSON>\s*(.*?)\s*</BLACKBOARD_JSON>", clean_reply, re.DOTALL)
                 if bb_match:
                     try:
-                        bb_data = json.loads(bb_match.group(1))
+                        st.session_state.blackboard = json.loads(bb_match.group(1))
                     except Exception:
-                        bb_data = None
-                    reply_text = re.sub(r"<BLACKBOARD_JSON>.*?</BLACKBOARD_JSON>", "", reply_text, flags=re.DOTALL).strip()
+                        pass
+                clean_reply = re.sub(r"<BLACKBOARD_JSON>.*?</BLACKBOARD_JSON>", "", clean_reply, flags=re.DOTALL).strip()
 
-            if any(k in prompt.lower() for k in ["favourite", "favorite", "my name", "i love", "i like", "my goal"]):
-                db_add_memory(user["id"], "preference", prompt)
-
-            db_save_message(st.session_state.conv_id, user["id"], prompt, "assistant", reply_text, image_b64=out_img_b64, blackboard=bb_data)
-            audio = generate_voice_bytes(reply_text, user["character_gender"])
-            st.session_state["last_audio"] = audio
-        except Exception as chat_err:
-            st.error(f"NIVORA could not reach Gemini right now: {chat_err}")
-            st.stop()
-    st.rerun()
+                # Generate Natural Male/Female Voice in the user's exact language
+                voice_bytes = generate_voice_bytes(clean_reply, user["character_gender"], lang=detected_lang)
+                st.session_state.last_audio = voice_bytes
+            except Exception as err:
+                st.error(f"NIVORA error: {err}")
+                st.stop()
+        st.rerun()
