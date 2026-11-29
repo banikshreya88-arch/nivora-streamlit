@@ -285,6 +285,10 @@ async def _tts_async(text: str, gender: str) -> bytes:
 def generate_voice_bytes(text: str, gender: str) -> bytes | None:
     try:
         return asyncio.run(_tts_async(text, gender))
+    except RuntimeError:
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            return ex.submit(asyncio.run, _tts_async(text, gender)).result(timeout=15)
     except Exception:
         return None
 
@@ -497,6 +501,9 @@ for m in msgs:
         if m.get("image_b64"):
             st.image(base64.b64decode(m["image_b64"]), width=260)
 
+if st.session_state.get("last_audio"):
+    st.audio(st.session_state["last_audio"], format="audio/mp3", autoplay=True)
+
 uploaded = st.file_uploader("Upload Image (Vision / Edit)", type=["png", "jpg", "jpeg", "webp"], label_visibility="collapsed")
 prompt = st.chat_input("Ask Anything...")
 
@@ -560,8 +567,7 @@ Long-term memories about {user['name']}:
 
             db_save_message(st.session_state.conv_id, user["id"], prompt, "assistant", reply_text, image_b64=out_img_b64, blackboard=bb_data)
             audio = generate_voice_bytes(reply_text, user["character_gender"])
-            if audio:
-                st.audio(audio, format="audio/mp3", autoplay=True)
+            st.session_state["last_audio"] = audio
         except Exception as chat_err:
             st.error(f"NIVORA could not reach Gemini right now: {chat_err}")
             st.stop()
