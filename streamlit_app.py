@@ -229,7 +229,7 @@ def call_gemini_auto(contents, config=None, is_image=False):
 
     last_err = None
     for key in keys:
-        client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=25000))
+        client = genai.Client(api_key=key)
         queue = list(candidates)
         tried = set()
         discovered = False
@@ -249,7 +249,9 @@ def call_gemini_auto(contents, config=None, is_image=False):
             except Exception as exc:
                 last_err = exc
                 err_str = str(exc)
-                if any(t in err_str.lower() for t in ["404", "not_found", "no longer available", "deprecated"]):
+                err_lower = err_str.lower()
+                # Switch model on 404/deprecated OR 500/503 overloaded/server errors
+                if any(t in err_lower for t in ["404", "not_found", "no longer available", "deprecated", "500", "503", "unavailable", "overloaded", "internal"]):
                     rec = re.search(r"models/([a-zA-Z0-9._-]+)", err_str)
                     if rec and rec.group(1) not in tried:
                         queue.insert(0, rec.group(1))
@@ -519,45 +521,48 @@ Long-term memories about {user['name']}:
 {bb_hint}"""
 
     with st.spinner("NIVORA is thinking..."):
-        parts = [types.Part.from_text(text=prompt)]
-        if img_bytes:
-            parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+        try:
+            parts = [types.Part.from_text(text=prompt)]
+            if img_bytes:
+                parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
 
-        is_edit = bool(img_bytes and any(k in prompt.lower() for k in ["edit", "background", "remove", "add", "enhance", "restore"]))
-        is_gen = bool(not img_bytes and any(k in prompt.lower() for k in ["generate an image", "create a picture", "make an image", "draw a picture"]))
+            is_edit = bool(img_bytes and any(k in prompt.lower() for k in ["edit", "background", "remove", "add", "enhance", "restore"]))
+            is_gen = bool(not img_bytes and any(k in prompt.lower() for k in ["generate an image", "create a picture", "make an image", "draw a picture"]))
 
-        out_img_b64 = None
-        bb_data = None
-        if is_edit or is_gen:
-            resp = call_gemini_auto(parts, config=types.GenerateContentConfig(response_modalities=["IMAGE", "TEXT"]), is_image=True)
-            reply_text = f"{user['name']}, here is your image!"
-            if resp.candidates:
-                for p in resp.candidates[0].content.parts:
-                    if getattr(p, "inline_data", None) and p.inline_data.data:
-                        out_img_b64 = base64.b64encode(p.inline_data.data).decode()
-                    elif getattr(p, "text", None):
-                        reply_text = p.text.strip()
-        else:
-            resp = call_gemini_auto(
-                [types.Content(role="user", parts=parts)],
-                config=types.GenerateContentConfig(system_instruction=sys_prompt, temperature=0.7),
-                is_image=False,
-            )
-            reply_text = (resp.text or "").strip()
-            bb_match = re.search(r"<BLACKBOARD_JSON>\s*(.*?)\s*</BLACKBOARD_JSON>", reply_text, re.DOTALL)
-            if bb_match:
-                try:
-                    bb_data = json.loads(bb_match.group(1))
-                except Exception:
-                    bb_data = None
-                reply_text = re.sub(r"<BLACKBOARD_JSON>.*?</BLACKBOARD_JSON>", "", reply_text, flags=re.DOTALL).strip()
+            out_img_b64 = None
+            bb_data = None
+            if is_edit or is_gen:
+                resp = call_gemini_auto(parts, config=types.GenerateContentConfig(response_modalities=["IMAGE", "TEXT"]), is_image=True)
+                reply_text = f"{user['name']}, here is your image!"
+                if resp.candidates:
+                    for p_item in resp.candidates[0].content.parts:
+                        if getattr(p_item, "inline_data", None) and p_item.inline_data.data:
+                            out_img_b64 = base64.b64encode(p_item.inline_data.data).decode()
+                        elif getattr(p_item, "text", None):
+                            reply_text = p_item.text.strip()
+            else:
+                resp = call_gemini_auto(
+                    [types.Content(role="user", parts=parts)],
+                    config=types.GenerateContentConfig(system_instruction=sys_prompt, temperature=0.7),
+                    is_image=False,
+                )
+                reply_text = (resp.text or "").strip()
+                bb_match = re.search(r"<BLACKBOARD_JSON>\s*(.*?)\s*</BLACKBOARD_JSON>", reply_text, re.DOTALL)
+                if bb_match:
+                    try:
+                        bb_data = json.loads(bb_match.group(1))
+                    except Exception:
+                        bb_data = None
+                    reply_text = re.sub(r"<BLACKBOARD_JSON>.*?</BLACKBOARD_JSON>", "", reply_text, flags=re.DOTALL).strip()
 
-        # Quick memory extraction
-        if any(k in prompt.lower() for k in ["favourite", "favorite", "my name", "i love", "i like", "my goal"]):
-            db_add_memory(user["id"], "preference", prompt)
+            if any(k in prompt.lower() for k in ["favourite", "favorite", "my name", "i love", "i like", "my goal"]):
+                db_add_memory(user["id"], "preference", prompt)
 
-        db_save_message(st.session_state.conv_id, user["id"], prompt, "assistant", reply_text, image_b64=out_img_b64, blackboard=bb_data)
-        audio = generate_voice_bytes(reply_text, user["character_gender"])
-        if audio:
-            st.audio(audio, format="audio/mp3", autoplay=True)
+            db_save_message(st.session_state.conv_id, user["id"], prompt, "assistant", reply_text, image_b64=out_img_b64, blackboard=bb_data)
+            audio = generate_voice_bytes(reply_text, user["character_gender"])
+            if audio:
+                st.audio(audio, format="audio/mp3", autoplay=True)
+        except Exception as chat_err:
+            st.error(f"NIVORA could not reach Gemini right now: {chat_err}")
+            st.stop()
     st.rerun()
