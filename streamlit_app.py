@@ -513,6 +513,7 @@ html_stage = f"""
     let phoneImg = null;
     let inspectMode = false;
     let inspectStart = 0;
+    let phoneMaxSec = 2.0;
 
     let mouthOpen = 0;
     let aiVoiceLevel = 0;
@@ -596,22 +597,24 @@ html_stage = f"""
         }});
       }}
 
-      // Virtual Phone Screen + 2-Second Inspect Lift Animation when photo is sent
+      // Virtual Phone Screen + 2s (or 6s if detailed) Inspect Lift, then clear photo from phone
       if (phoneImg && phoneImg.complete) {{
         const elapsed = (now - inspectStart) / 1000;
         let lift = 0;
         if (inspectMode) {{
-          if (elapsed < 0.35) {{
-            lift = elapsed / 0.35;
-          }} else if (elapsed < 2.0) {{
+          if (elapsed < 0.3) {{
+            lift = elapsed / 0.3;
+          }} else if (elapsed < phoneMaxSec) {{
             lift = 1;
-          }} else if (elapsed < 2.45) {{
-            lift = 1 - (elapsed - 2.0) / 0.45;
+          }} else if (elapsed < phoneMaxSec + 0.35) {{
+            lift = 1 - (elapsed - phoneMaxSec) / 0.35;
           }} else {{
             lift = 0;
             inspectMode = false;
+            phoneImg = null;
           }}
         }}
+        if (phoneImg) {{
         const px = baseOffX + (phoneCfg.x + (0.5 - phoneCfg.x - phoneCfg.w / 2) * lift * 0.65) * drawW;
         const py = baseOffY + (phoneCfg.y - lift * 0.08) * drawH;
         const pw = phoneCfg.w * drawW * (1 + lift * 0.85);
@@ -631,6 +634,7 @@ html_stage = f"""
         ctx.clip();
         ctx.drawImage(phoneImg, px, py, pw, ph);
         ctx.restore();
+        }}
       }}
 
       // Real-time Audio-Driven Lip-Sync
@@ -704,6 +708,7 @@ html_stage = f"""
         const dataUrl = ev.target.result;
         phoneImg = new Image();
         phoneImg.src = dataUrl;
+        phoneMaxSec = 2.0;
         inspectMode = true;
         inspectStart = performance.now();
 
@@ -716,7 +721,7 @@ html_stage = f"""
           }}));
           ws.send(JSON.stringify({{
             realtimeInput: {{
-              text: "I just showed you this photo on my phone. Look at it carefully and explain or react in the language we are speaking."
+              text: "I just sent you a photo. First immediately say 'দেখছি...' (or 'देख रहा हूँ'/'देख रही हूँ' in Hindi, 'Looking...' in English — in the exact language we are speaking), carefully inspect every detail in the image, and if the image has lots of details, text, or complex objects, call the hold_photo_6s tool right away. Then explain everything you see in the user's language."
             }}
           }}));
         }}
@@ -919,6 +924,13 @@ html_stage = f"""
                   }},
                   required: ["title", "summary", "steps"]
                 }}
+              }}, {{
+                name: "hold_photo_6s",
+                description: "Call this immediately when the uploaded photo has many details, text, or complex objects so it stays on screen for 6 seconds instead of 2 seconds.",
+                parameters: {{
+                  type: "OBJECT",
+                  properties: {{}}
+                }}
               }}]
             }}]
           }}
@@ -960,6 +972,13 @@ html_stage = f"""
                 name: fc.name,
                 id: fc.id,
                 response: {{ result: {{ status: "displayed_on_screen" }} }}
+              }});
+            }} else if (fc.name === "hold_photo_6s") {{
+              phoneMaxSec = 6.0;
+              responses.push({{
+                name: fc.name,
+                id: fc.id,
+                response: {{ result: {{ status: "holding_photo_6_seconds" }} }}
               }});
             }}
           }}
